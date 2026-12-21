@@ -1,0 +1,8 @@
+initial: 0 0
+set 30: rotationX=-30 rotationY=30
+set -45: rotationX=45 rotationY=-45
+set 90: rotationX=-90 rotationY=90
+set -120: rotationX=120 rotationY=-120
+set 0: rotationX=0 rotationY=0
+scaleX=1 scaleY=1 rotation=0 x=0
+tween reached -90 after 9 steps
