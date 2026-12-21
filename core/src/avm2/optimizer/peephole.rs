@@ -174,3 +174,28 @@ pub fn postprocess_peephole<'gc>(ops: &[Cell<Op<'gc>>], jump_targets: &HashSet<u
         }
     }
 }
+
+/// Fuses common op pairs into single ops. This must run after dead store
+/// elimination, which does not know about the fused ops.
+pub fn fuse_peephole(ops: &[Cell<Op<'_>>], jump_targets: &HashSet<usize>) {
+    let mut last_op: Option<&Cell<Op<'_>>> = None;
+
+    for (i, current_op) in ops.iter().enumerate() {
+        if jump_targets.contains(&i) {
+            last_op = None;
+        }
+
+        if let Some(last_op) = last_op
+            && let (Op::GetLocal { index: local }, Op::GetSlot { index: slot }) =
+                (last_op.get(), current_op.get())
+            && let Ok(slot) = u32::try_from(slot)
+        {
+            last_op.set(Op::Nop);
+            current_op.set(Op::GetLocalSlot { local, slot });
+        }
+
+        if !matches!(current_op.get(), Op::Nop) {
+            last_op = Some(current_op);
+        }
+    }
+}
