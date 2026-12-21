@@ -2750,7 +2750,8 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
             return false;
         }
 
-        if self.world_bounds(BoundsMode::Engine).contains(point) {
+        let needs_bounds = self.scroll_rect().is_some() || self.masker().is_some();
+        if !needs_bounds || self.world_bounds(BoundsMode::Engine).contains(point) {
             let Some(local_matrix) = self.global_to_local_matrix() else {
                 return false;
             };
@@ -2784,6 +2785,9 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
 
             let point = local_matrix * point;
             if let Some(drawing) = self.drawing()
+                && drawing
+                    .self_bounds(BoundsMode::Engine.includes_strokes())
+                    .contains(point)
                 && drawing.hit_test(point, &local_matrix)
             {
                 return true;
