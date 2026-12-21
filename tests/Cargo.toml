@@ -21,6 +21,7 @@ ruffle_test_framework = { path = "framework", features = ["clap"] }
 serde = { workspace = true }
 temp-dir = "0.2.0"
 toml = { workspace = true }
+wasmi = { version = "2.0.6", optional = true }
 
 [dev-dependencies]
 env_logger = "0.11.10"
@@ -43,6 +44,7 @@ imgtests = [
 freetype = ["ruffle_test_framework/freetype"]
 jpegxr = ["ruffle_test_framework/jpegxr"]
 lzma = ["ruffle_test_framework/lzma"]
+su_jit = ["wasmi"]
 
 [[test]]
 name = "tests"

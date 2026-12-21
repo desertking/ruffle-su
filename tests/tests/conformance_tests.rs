@@ -35,7 +35,12 @@ struct RuffleTestOpts {
     compile_mode: CompileMode,
 }
 
+#[cfg(feature = "su_jit")]
+mod su_jit;
+
 fn main() {
+    #[cfg(feature = "su_jit")]
+    su_jit::install_from_env();
     let default_log_filter = default_log_filter();
 
     let _ = env_logger::Builder::from_env(
