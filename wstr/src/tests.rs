@@ -440,3 +440,15 @@ fn parse() {
     test_i32(b"-");
     test_i32(b"+");
 }
+
+#[test]
+fn eq_ignore_case() {
+    assert!(bstr!(b"onRelease").eq_ignore_case(bstr!(b"ONRELEASE")));
+    assert!(bstr!(b"onRelease").eq_ignore_case(wstr!('O''N''r''e''l''e''a''s''e')));
+    assert!(!bstr!(b"onRelease").eq_ignore_case(bstr!(b"onReleaseOutside")));
+    assert!(!bstr!(b"onPress").eq_ignore_case(bstr!(b"onPresx")));
+    assert!(bstr!(b"\xC4rger").eq_ignore_case(bstr!(b"\xE4RGER")));
+    assert!(bstr!(b"\xC4rger").eq_ignore_case(wstr!('\u{E4}''r''g''e''r')));
+    assert!(!bstr!(b"\xC4rger").eq_ignore_case(bstr!(b"Arger")));
+    assert!(bstr!(b"").eq_ignore_case(bstr!(b"")));
+}
