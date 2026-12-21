@@ -2363,6 +2363,42 @@ impl<'gc> MovieClip<'gc> {
         }
     }
 
+    fn may_be_picked_as_button(
+        self,
+        context: &mut UpdateContext<'gc>,
+        point: Point<Twips>,
+    ) -> bool {
+        if self.forced_button_mode()
+            || self
+                .0
+                .clip_event_flags
+                .get()
+                .intersects(ClipEvent::BUTTON_EVENT_FLAGS)
+        {
+            return true;
+        }
+        let mut options = HitTestOptions::SKIP_INVISIBLE;
+        options.set(HitTestOptions::SKIP_MASK, self.maskee().is_none());
+        if self.hit_test_shape(context, point, options) {
+            return true;
+        }
+        if self.avm1_parent().is_none() {
+            return false;
+        }
+        let Some(object) = self.0.object1.get() else {
+            return false;
+        };
+        let mut activation = Avm1Activation::from_nothing(
+            context,
+            ActivationIdentifier::root("[Mouse Pick]"),
+            self.avm1_root(),
+        );
+        let hit_area = istr!(activation.context, "hitArea");
+        let resolve = istr!(activation.context, "__resolve");
+        object.has_property(&mut activation, hit_area)
+            || object.has_property(&mut activation, resolve)
+    }
+
     /// Remove all tags matching the given filter off the internal tag queue.
     fn unqueue_filtered(
         self,
@@ -3048,7 +3084,8 @@ impl<'gc> TInteractiveObject<'gc> for MovieClip<'gc> {
             if self.mouse_enabled() {
                 // This MovieClip operates in "button mode" if it has a mouse handler,
                 // either via on(..) or via property mc.onRelease, etc.
-                let is_button_mode = self.is_button_mode(context);
+                let is_button_mode =
+                    self.may_be_picked_as_button(context, point) && self.is_button_mode(context);
 
                 if is_button_mode {
                     // A `hitArea` that currently resolves to a display object
