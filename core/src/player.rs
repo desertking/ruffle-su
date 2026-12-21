@@ -629,7 +629,7 @@ impl Player {
         self.update_net_connections();
         self.update_workers();
         self.update_timers(dt);
-        self.update(|context| {
+        self.update_without_mouse_pick(|context| {
             StreamManager::tick(context, dt);
         });
         self.audio.tick();
@@ -2427,6 +2427,27 @@ impl Player {
         rval
     }
 
+    fn update_without_mouse_pick<F, R>(&mut self, func: F) -> R
+    where
+        F: for<'gc> FnOnce(&mut UpdateContext<'gc>) -> R,
+    {
+        let rval = self.mutate_with_update_context(|context| {
+            let rval = func(context);
+
+            Self::run_actions(context);
+
+            rval
+        });
+
+        self.mutate_with_update_context(|context| {
+            Self::update_drag(context);
+        });
+
+        self.gc_arena.borrow_mut().collect_debt();
+
+        rval
+    }
+
     pub fn flush_shared_objects(&mut self) {
         self.update(|context| {
             if let Some(mut avm1_activation) =
@@ -2472,9 +2493,13 @@ impl Player {
 
     /// Apply worker state changes and dispatch their `workerState` events.
     pub fn update_workers(&mut self) {
-        self.update(|context| {
-            Avm2::update_pending_workers(context);
-        });
+        let has_pending = self
+            .mutate_with_update_context(|context| !context.avm2.pending_worker_updates.is_empty());
+        if has_pending {
+            self.update(|context| {
+                Avm2::update_pending_workers(context);
+            });
+        }
     }
 
     /// Update connected NetConnections.
