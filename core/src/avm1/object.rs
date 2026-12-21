@@ -22,6 +22,7 @@ use crate::avm1::globals::transform::TransformObject;
 use crate::avm1::globals::xml::Xml;
 use crate::avm1::globals::xml_socket::XmlSocket;
 use crate::avm1::object::super_object::SuperObject;
+use crate::avm1::property_map;
 use crate::avm1::xml::XmlNode;
 use crate::avm1::{Activation, Error, Value};
 use crate::bitmap::bitmap_data::BitmapData;
@@ -40,6 +41,7 @@ mod script_object;
 pub mod stage_object;
 pub mod super_object;
 
+use script_object::LocalProperty;
 pub use script_object::{Object, ObjectHandle, ObjectWeak};
 
 /// Parse a canonical nonnegative AVM1 array index.
@@ -446,33 +448,42 @@ pub fn search_prototype<'gc>(
 ) -> Result<Option<(Value<'gc>, u8)>, Error<'gc>> {
     let mut depth = 0;
     let orig_proto = proto;
+    let name_hash = property_map::hash_key(&name);
+    let proto_hash = property_map::hash_key(WStr::from_units(b"__proto__"));
 
     while let Value::Object(p) = proto {
         if depth == 255 {
             return Err(Error::PrototypeRecursionLimit);
         }
 
-        if let Some(result) = p.call_getter(name, this.into(), activation).transpose() {
-            match result {
-                Err(Error::PropertyRecursionLimit) => {
-                    // Flash falls back to local resolution for compatibility
-                    // with SWF<7.
+        match p.lookup_local_hashed(name, name_hash, activation) {
+            LocalProperty::Getter {
+                property_id,
+                getter,
+            } => {
+                let result = Object::exec_getter(getter, property_id, this.into(), activation);
+                match result {
+                    Err(Error::PropertyRecursionLimit) => {
+                        // Flash falls back to local resolution for compatibility
+                        // with SWF<7.
+                        if let Some(value) = p.get_local_stored(name, activation) {
+                            return Ok(Some((value, depth)));
+                        }
+                    }
+                    // TODO Should we propagate all errors here?
+                    Err(e @ Error::ThrownValue(_)) => return Err(e),
+                    Err(e @ Error::FunctionRecursionLimit(_)) => return Err(e),
+                    _ => {
+                        let value = result.unwrap_or(Value::Undefined);
+                        return Ok(Some((value, depth)));
+                    }
                 }
-                // TODO Should we propagate all errors here?
-                Err(e @ Error::ThrownValue(_)) => return Err(e),
-                Err(e @ Error::FunctionRecursionLimit(_)) => return Err(e),
-                _ => {
-                    let value = result.unwrap_or(Value::Undefined);
-                    return Ok(Some((value, depth)));
-                }
-            };
+            }
+            LocalProperty::Stored(value) => return Ok(Some((value, depth))),
+            LocalProperty::Missing => {}
         }
 
-        if let Some(value) = p.get_local_stored(name, activation) {
-            return Ok(Some((value, depth)));
-        }
-
-        proto = p.proto(activation);
+        proto = p.proto_hashed(proto_hash, activation);
         depth += 1;
     }
 
