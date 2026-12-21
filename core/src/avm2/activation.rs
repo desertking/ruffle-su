@@ -691,6 +691,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                 Op::GetScriptGlobals { script } => self.op_get_script_globals(*script),
                 Op::GetDescendants { multiname } => self.op_get_descendants(*multiname),
                 Op::GetSlot { index } => self.op_get_slot(*index),
+                Op::GetLocalSlot { local, slot } => self.op_get_local_slot(*local, *slot as usize),
                 Op::SetSlot { index } => self.op_set_slot(*index),
                 Op::SetSlotCoerceI { index } => self.op_set_slot_coerce_i(*index),
                 Op::SetSlotNoCoerce { index } => self.op_set_slot_no_coerce(*index),
@@ -1673,6 +1674,17 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         // changes. This is important here because getslot is one of the hottest
         // ops in most SWFs.
         stack_top.set(value);
+
+        Ok(())
+    }
+
+    fn op_get_local_slot(&mut self, local: u32, slot: usize) -> Result<(), Error<'gc>> {
+        let object = self
+            .local_register(local)
+            .null_check(self, None)?
+            .as_object()
+            .expect("Cannot get_slot on primitive");
+        self.push_stack(object.get_slot(slot));
 
         Ok(())
     }
