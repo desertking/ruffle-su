@@ -1,5 +1,6 @@
 package {
     import flash.display.Sprite;
+    import flash.geom.Matrix;
 
     public class Test extends Sprite {
         public function Test() {
@@ -28,6 +29,12 @@ package {
                 steps++;
             }
             trace("tween reached " + r.rotationY + " after " + steps + " steps");
+
+            var flip:Sprite = new Sprite();
+            var original:Matrix = flip.transform.matrix;
+            flip.rotationY = 180;
+            flip.transform.matrix = original;
+            trace("after matrix reset: rotationX=" + flip.rotationX + " rotationY=" + flip.rotationY);
         }
     }
 }
