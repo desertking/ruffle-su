@@ -330,6 +330,8 @@ pub trait Context3D: Any {
     fn process_command(&mut self, command: Context3DCommand<'_>);
 
     fn present(&mut self);
+
+    fn flush(&mut self) {}
 }
 
 #[derive(Copy, Clone, Debug)]
