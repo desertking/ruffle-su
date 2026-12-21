@@ -131,6 +131,14 @@ pub fn str_eq(left: &WStr, right: &WStr) -> bool {
 }
 
 pub fn str_eq_ignore_case(left: &WStr, right: &WStr) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    if let (Units::Bytes(a), Units::Bytes(b)) = (left.units(), right.units()) {
+        return a.iter().zip(b).all(|(&x, &y)| {
+            x == y || utils::swf_to_lowercase(x.into()) == utils::swf_to_lowercase(y.into())
+        });
+    }
     let left = left.iter().map(utils::swf_to_lowercase);
     let right = right.iter().map(utils::swf_to_lowercase);
     left.eq(right)
