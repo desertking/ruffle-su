@@ -11,7 +11,7 @@ use crate::surface::target::{CommandTarget, PoolOrArcTexture};
 use crate::{Descriptors, PosUvVertex, as_texture};
 use ruffle_render::backend::ShapeHandle;
 use ruffle_render::bitmap::{BitmapHandle, PixelRegion, PixelSnapping};
-use ruffle_render::commands::{CommandHandler, CommandList, RenderBlendMode};
+use ruffle_render::commands::{Command, CommandHandler, CommandList, RenderBlendMode};
 use ruffle_render::lines::{emulate_line, emulate_line_rect};
 use ruffle_render::matrix::Matrix;
 use ruffle_render::quality::StageQuality;
@@ -202,10 +202,109 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             }
         }
     }
+
+    fn render_bitmap_with_blend(
+        &mut self,
+        bitmap: BitmapHandle,
+        mut transform: Transform,
+        smoothing: bool,
+        pixel_snapping: PixelSnapping,
+        region: PixelRegion,
+        blend_mode: TrivialBlend,
+    ) {
+        let texture = as_texture(&bitmap);
+
+        pixel_snapping.apply(&mut transform.matrix);
+        transform.matrix *= Matrix::scale(region.width() as f32, region.height() as f32);
+
+        let binds = texture.bind_group(
+            false,
+            smoothing,
+            &self.descriptors.device,
+            &self.descriptors.bind_layouts.bitmap,
+            bitmap.clone(),
+            &self.descriptors.bitmap_samplers,
+        );
+
+        let command_builder = |draw_offsets| DrawCommand::RenderTexture {
+            _texture: Some(PoolOrArcTexture::Manual((
+                texture.texture.clone(),
+                texture.view.clone(),
+            ))),
+            binds: binds.bind_group.clone(),
+            draw_offsets,
+            blend_mode,
+            render_stage3d: false,
+        };
+
+        let texture_width = texture.texture.width();
+        let texture_height = texture.texture.height();
+
+        if region.x_min == 0
+            && region.y_min == 0
+            && region.width() == texture_width
+            && region.height() == texture_height
+        {
+            // Special case "full texture" so that we can merge subsequent draw calls
+            self.add_to_current(
+                &transform,
+                &mut None,
+                DrawVertices::PosUvQuad,
+                command_builder,
+            );
+        } else {
+            let (u0, u1, v0, v1) = (
+                region.x_min as f32 / texture_width as f32,
+                region.x_max as f32 / texture_width as f32,
+                region.y_min as f32 / texture_height as f32,
+                region.y_max as f32 / texture_height as f32,
+            );
+            let vertices = &[
+                PosUvVertex::new(0.0, 0.0, u0, v0, 1.0),
+                PosUvVertex::new(1.0, 0.0, u1, v0, 1.0),
+                PosUvVertex::new(1.0, 1.0, u1, v1, 1.0),
+                PosUvVertex::new(0.0, 1.0, u0, v1, 1.0),
+            ];
+            self.add_to_current(
+                &transform,
+                &mut None,
+                DrawVertices::CustomPosUvQuad(bytemuck::cast_slice(vertices)),
+                command_builder,
+            );
+        };
+    }
 }
 
 impl CommandHandler for WgpuCommandHandler<'_, '_> {
-    fn blend(&mut self, commands: CommandList, blend_mode: RenderBlendMode) {
+    fn blend(&mut self, mut commands: CommandList, blend_mode: RenderBlendMode) {
+        if let RenderBlendMode::Builtin(mode) = blend_mode {
+            if matches!(mode, BlendMode::Normal | BlendMode::Layer)
+                && is_plain_layer_content(&commands.commands)
+            {
+                commands.execute(self);
+                return;
+            }
+            if let BlendType::Trivial(trivial) = BlendType::from(RenderBlendMode::Builtin(mode))
+                && let [Command::RenderBitmap { .. }] = commands.commands.as_slice()
+                && let Some(Command::RenderBitmap {
+                    bitmap,
+                    transform,
+                    smoothing,
+                    pixel_snapping,
+                    region,
+                }) = commands.commands.pop()
+            {
+                self.render_bitmap_with_blend(
+                    bitmap,
+                    transform,
+                    smoothing,
+                    pixel_snapping,
+                    region,
+                    trivial,
+                );
+                return;
+            }
+        }
         let surface = Surface::new(
             self.descriptors,
             self.quality,
@@ -315,71 +414,19 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
     fn render_bitmap(
         &mut self,
         bitmap: BitmapHandle,
-        mut transform: Transform,
+        transform: Transform,
         smoothing: bool,
         pixel_snapping: PixelSnapping,
         region: PixelRegion,
     ) {
-        let texture = as_texture(&bitmap);
-
-        pixel_snapping.apply(&mut transform.matrix);
-        transform.matrix *= Matrix::scale(region.width() as f32, region.height() as f32);
-
-        let binds = texture.bind_group(
-            false,
+        self.render_bitmap_with_blend(
+            bitmap,
+            transform,
             smoothing,
-            &self.descriptors.device,
-            &self.descriptors.bind_layouts.bitmap,
-            bitmap.clone(),
-            &self.descriptors.bitmap_samplers,
+            pixel_snapping,
+            region,
+            TrivialBlend::Normal,
         );
-
-        let command_builder = |draw_offsets| DrawCommand::RenderTexture {
-            _texture: Some(PoolOrArcTexture::Manual((
-                texture.texture.clone(),
-                texture.view.clone(),
-            ))),
-            binds: binds.bind_group.clone(),
-            draw_offsets,
-            blend_mode: TrivialBlend::Normal,
-            render_stage3d: false,
-        };
-
-        let texture_width = texture.texture.width();
-        let texture_height = texture.texture.height();
-
-        if region.x_min == 0
-            && region.y_min == 0
-            && region.width() == texture_width
-            && region.height() == texture_height
-        {
-            // Special case "full texture" so that we can merge subsequent draw calls
-            self.add_to_current(
-                &transform,
-                &mut None,
-                DrawVertices::PosUvQuad,
-                command_builder,
-            );
-        } else {
-            let (u0, u1, v0, v1) = (
-                region.x_min as f32 / texture_width as f32,
-                region.x_max as f32 / texture_width as f32,
-                region.y_min as f32 / texture_height as f32,
-                region.y_max as f32 / texture_height as f32,
-            );
-            let vertices = &[
-                PosUvVertex::new(0.0, 0.0, u0, v0, 1.0),
-                PosUvVertex::new(1.0, 0.0, u1, v0, 1.0),
-                PosUvVertex::new(1.0, 1.0, u1, v1, 1.0),
-                PosUvVertex::new(0.0, 1.0, u0, v1, 1.0),
-            ];
-            self.add_to_current(
-                &transform,
-                &mut None,
-                DrawVertices::CustomPosUvQuad(bytemuck::cast_slice(vertices)),
-                command_builder,
-            );
-        };
     }
 
     fn render_stage3d(&mut self, bitmap: BitmapHandle, mut transform: Transform) {
@@ -629,4 +676,18 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             },
         );
     }
+}
+
+fn is_plain_layer_content(commands: &[Command]) -> bool {
+    commands.iter().all(|command| match command {
+        Command::RenderBitmap { .. }
+        | Command::RenderShape { .. }
+        | Command::DrawRect { .. }
+        | Command::DrawLine { .. }
+        | Command::DrawLineRect { .. } => true,
+        Command::Blend(inner, RenderBlendMode::Builtin(BlendMode::Normal | BlendMode::Layer)) => {
+            is_plain_layer_content(&inner.commands)
+        }
+        _ => false,
+    })
 }
