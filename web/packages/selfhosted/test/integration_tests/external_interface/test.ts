@@ -269,6 +269,25 @@ describe("ExternalInterface", () => {
         ]);
     });
 
+    it("returns undefined for a cyclic return value", async () => {
+        const player = await browser.$("<ruffle-object>").getElement();
+        await browser.execute((player) => {
+            player.callMethodWithDelay(
+                "function(){var o={a:1};o.self=o;return o}",
+            );
+        }, player);
+
+        await browser.pause(200);
+
+        await expectTraceOutput(browser, player, [
+            "callMethodWithDelay called with 1 argument",
+            `  [
+    "function(){var o={a:1};o.self=o;return o}"
+  ]`,
+            "  call(function(){var o={a:1};o.self=o;return o}, ...) = undefined",
+        ]);
+    });
+
     it("supports calling a method that doesn't exist", async () => {
         const player = await browser.$("<ruffle-object>").getElement();
         await browser.execute((player) => {
