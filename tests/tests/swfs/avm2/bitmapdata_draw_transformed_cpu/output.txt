@@ -1,0 +1,200 @@
+scale_smooth 1,1
+128
+32
+64
+96
+scale_smooth 8,9
+199
+28
+37
+72
+scale_smooth 12,20
+205
+47
+89
+72
+scale_smooth 20,12
+218
+92
+49
+69
+scale_smooth 24,24
+224
+116
+114
+68
+scale_smooth 30,33
+234
+155
+169
+66
+scale_smooth 38,10
+247
+211
+35
+64
+scale_smooth 40,40
+250
+227
+222
+64
+scale_nearest 1,1
+128
+32
+64
+96
+scale_nearest 8,9
+196
+21
+31
+73
+scale_nearest 12,20
+204
+44
+100
+71
+scale_nearest 20,12
+220
+98
+51
+68
+scale_nearest 24,24
+228
+130
+134
+67
+scale_nearest 30,33
+240
+182
+199
+66
+scale_nearest 38,10
+128
+32
+64
+96
+scale_nearest 40,40
+128
+32
+64
+96
+rotate_add 1,1
+128
+32
+64
+96
+rotate_add 8,9
+128
+32
+64
+96
+rotate_add 12,20
+196
+34
+135
+107
+rotate_add 20,12
+200
+45
+74
+107
+rotate_add 24,24
+220
+114
+126
+109
+rotate_add 30,33
+240
+200
+165
+110
+rotate_add 38,10
+128
+32
+64
+96
+rotate_add 40,40
+128
+32
+64
+96
+ct_normal 1,1
+128
+32
+64
+96
+ct_normal 8,9
+177
+26
+49
+66
+ct_normal 12,20
+185
+51
+82
+62
+ct_normal 20,12
+201
+116
+56
+57
+ct_normal 24,24
+209
+154
+105
+55
+ct_normal 30,33
+128
+32
+64
+96
+ct_normal 38,10
+128
+32
+64
+96
+ct_normal 40,40
+128
+32
+64
+96
+opaque_target 1,1
+255
+32
+64
+96
+opaque_target 8,9
+255
+32
+64
+96
+opaque_target 12,20
+255
+58
+83
+133
+opaque_target 20,12
+255
+32
+64
+96
+opaque_target 24,24
+255
+141
+143
+146
+opaque_target 30,33
+255
+173
+230
+149
+opaque_target 38,10
+255
+32
+64
+96
+opaque_target 40,40
+255
+32
+64
+96
