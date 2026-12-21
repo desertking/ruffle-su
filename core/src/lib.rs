@@ -15,6 +15,7 @@ extern crate num_derive;
 #[macro_use]
 mod avm1;
 mod avm2;
+pub use avm2::jit::{JitBackend, jit_stats, set_jit_backend};
 mod avm_rng;
 mod binary_data;
 pub mod bitmap;

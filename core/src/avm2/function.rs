@@ -316,6 +316,10 @@ pub fn exec<'gc>(
                 return Err(make_error_1001(activation, method));
             }
 
+            if let Some(value) = crate::avm2::jit::try_exec(method, user_arguments, activation)? {
+                return Ok(value);
+            }
+
             // We must initialize the stack frame here so the lifetime works out
             let stack = activation.context.avm2.stack;
             let stack_frame = stack.get_frame_for_method(method);
