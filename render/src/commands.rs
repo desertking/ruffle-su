@@ -92,6 +92,18 @@ impl CommandList {
     pub fn drawing_mask(&self) -> bool {
         self.maskers_in_progress > 0
     }
+
+    pub fn contains_blend(&self) -> bool {
+        self.commands
+            .iter()
+            .any(|command| matches!(command, Command::Blend(..)))
+    }
+
+    pub fn append(&mut self, other: CommandList) {
+        if self.maskers_in_progress <= 1 {
+            self.commands.extend(other.commands);
+        }
+    }
 }
 
 impl CommandHandler for CommandList {
