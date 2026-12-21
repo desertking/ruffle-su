@@ -27,6 +27,14 @@ use swf::{BlendMode, ColorTransform, Fixed8, Fixed16, Rectangle, Twips};
 
 mod copy_on_cpu;
 
+fn region_contains(outer: PixelRegion, inner: PixelRegion) -> bool {
+    inner.is_empty()
+        || (outer.x_min <= inner.x_min
+            && outer.y_min <= inner.y_min
+            && outer.x_max >= inner.x_max
+            && outer.y_max >= inner.y_max)
+}
+
 /// AVM1 and AVM2 have a shared set of operations they can perform on BitmapDatas.
 /// Instead of directly manipulating the BitmapData in each place, they should call
 /// a shared method here which will do it.
@@ -52,8 +60,11 @@ pub fn fill_rect<'gc>(
     }
 
     let is_full = rect.width() == target.width() && rect.height() == target.height();
+    let covers_gpu_changes = target
+        .gpu_dirty_region()
+        .is_some_and(|dirty| region_contains(rect, dirty));
 
-    let target = if is_full {
+    let target = if is_full || covers_gpu_changes {
         // If we're filling the whole region, we can discard the gpu data
         target.overwrite_cpu_pixels_from_gpu(mc).0
     } else {

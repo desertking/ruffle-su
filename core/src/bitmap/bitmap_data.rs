@@ -349,6 +349,10 @@ impl<'gc> BitmapData<'gc> {
         self.0.can_read(read_area)
     }
 
+    pub fn gpu_dirty_region(&self) -> Option<PixelRegion> {
+        self.0.gpu_dirty_region()
+    }
+
     #[cfg(feature = "egui")]
     pub fn debug_sync_status(&self) -> std::borrow::Cow<'static, str> {
         self.0.debug_sync_status()
@@ -679,6 +683,14 @@ mod wrapper {
                 pixel_snapping,
                 inner_bitmap_data.full_region(),
             );
+        }
+
+        pub fn gpu_dirty_region(&self) -> Option<PixelRegion> {
+            if let DirtyState::GpuModified(_, area) = self.0.borrow().dirty_state {
+                Some(area)
+            } else {
+                None
+            }
         }
 
         pub fn can_read(&self, read_area: PixelRegion) -> bool {
