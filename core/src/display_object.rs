@@ -273,6 +273,8 @@ pub struct DisplayObjectBase<'gc> {
     color_transform: Cell<ColorTransform>,
     perspective_projection: Cell<Option<PerspectiveProjection>>,
     tz: Cell<f64>,
+    rotation_x_3d: Cell<f64>,
+    rotation_y_3d: Cell<f64>,
 
     // Cached transform properties `_xscale`, `_yscale`, `_rotation`.
     // These are expensive to calculate, so they will be calculated and cached
@@ -351,6 +353,8 @@ impl Default for DisplayObjectBase<'_> {
             color_transform: Default::default(),
             perspective_projection: Default::default(),
             tz: Cell::new(0.0),
+            rotation_x_3d: Cell::new(0.0),
+            rotation_y_3d: Cell::new(0.0),
             rotation: Cell::new(Degrees::from_radians(0.0)),
             scale_x: Cell::new(Percent::from_unit(1.0)),
             scale_y: Cell::new(Percent::from_unit(1.0)),
@@ -405,7 +409,7 @@ impl<'gc> DisplayObjectBase<'gc> {
     fn transform(&self, apply_matrix: bool) -> Transform {
         Transform {
             matrix: if apply_matrix {
-                self.matrix.get()
+                self.matrix.get() * self.orthographic_3d_rotation()
             } else {
                 Matrix::IDENTITY
             },
@@ -417,6 +421,39 @@ impl<'gc> DisplayObjectBase<'gc> {
 
     pub fn matrix(&self) -> Matrix {
         self.matrix.get()
+    }
+
+    fn orthographic_3d_rotation(&self) -> Matrix {
+        let rx = self.rotation_x_3d.get();
+        let ry = self.rotation_y_3d.get();
+        if (rx == 0.0 && ry == 0.0) || !rx.is_finite() || !ry.is_finite() {
+            return Matrix::IDENTITY;
+        }
+        let (sin_x, cos_x) = rx.to_radians().sin_cos();
+        let (sin_y, cos_y) = ry.to_radians().sin_cos();
+        Matrix {
+            a: cos_y as f32,
+            b: 0.0,
+            c: (sin_x * sin_y) as f32,
+            d: cos_x as f32,
+            ..Matrix::IDENTITY
+        }
+    }
+
+    pub fn rotation_x_3d(&self) -> f64 {
+        self.rotation_x_3d.get()
+    }
+
+    pub fn rotation_y_3d(&self) -> f64 {
+        self.rotation_y_3d.get()
+    }
+
+    pub fn set_rotation_x_3d(&self, degrees: f64) -> bool {
+        self.rotation_x_3d.replace(degrees) != degrees
+    }
+
+    pub fn set_rotation_y_3d(&self, degrees: f64) -> bool {
+        self.rotation_y_3d.replace(degrees) != degrees
     }
 
     pub fn set_matrix(&self, matrix: Matrix) {
@@ -1485,6 +1522,24 @@ pub trait TDisplayObject<'gc>:
     #[no_dynamic]
     fn set_color_transform(self, color_transform: ColorTransform) {
         self.base().set_color_transform(color_transform)
+    }
+
+    fn set_rotation_x_3d(self, degrees: f64) {
+        if self.base().set_rotation_x_3d(degrees) {
+            self.base().set_transformed_by_script(true);
+            if let Some(parent) = self.parent() {
+                parent.invalidate_cached_bitmap();
+            }
+        }
+    }
+
+    fn set_rotation_y_3d(self, degrees: f64) {
+        if self.base().set_rotation_y_3d(degrees) {
+            self.base().set_transformed_by_script(true);
+            if let Some(parent) = self.parent() {
+                parent.invalidate_cached_bitmap();
+            }
+        }
     }
 
     /// Sets the perspective projection of this object.
