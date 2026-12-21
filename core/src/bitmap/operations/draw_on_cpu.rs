@@ -5,6 +5,7 @@ use ruffle_render::matrix::Matrix;
 use swf::{ColorTransform, Rectangle, Twips};
 
 const MAX_PIXELS: u64 = 1 << 17;
+const MAX_READBACK_SOURCE_PIXELS: u64 = 1 << 15;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CpuBlend {
@@ -84,7 +85,10 @@ pub fn draw_transformed_on_cpu<'gc>(
     }
 
     let whole_source = PixelRegion::for_whole_size(sw, sh);
-    if !source.can_read(whole_source) || !target.can_read(PixelRegion::for_whole_size(tw, th)) {
+    let source_needs_readback = !source.can_read(whole_source);
+    if (source_needs_readback && sw as u64 * sh as u64 > MAX_READBACK_SOURCE_PIXELS)
+        || !target.can_read(PixelRegion::for_whole_size(tw, th))
+    {
         return false;
     }
 
