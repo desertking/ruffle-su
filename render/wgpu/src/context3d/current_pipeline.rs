@@ -5,6 +5,9 @@ use ruffle_render::backend::{
     Context3DVertexBufferFormat, Context3DWrapMode, Texture,
 };
 
+use lru::LruCache;
+use std::cell::RefCell;
+use std::num::NonZeroUsize;
 use wgpu::{
     BindGroupEntry, BindingResource, BufferDescriptor, BufferUsages, FrontFace, TextureView,
 };
@@ -125,6 +128,24 @@ pub struct CurrentPipeline {
     // (which allows rendering with an 'ignoresampler' tex opcode,
     // and no calls to Context3D.setSamplerStateAt)
     sampler_configs: [SamplerConfig; 8],
+
+    pipeline_cache: RefCell<LruCache<PipelineKey, (wgpu::RenderPipeline, Rc<ShaderPairAgal>)>>,
+}
+
+type VertexBufferKey = (u64, Vec<(wgpu::VertexFormat, u64, u32)>);
+
+#[derive(Hash, Eq, PartialEq)]
+struct PipelineKey {
+    shaders: usize,
+    compile_data: ShaderCompileData,
+    vertex_buffers: Vec<VertexBufferKey>,
+    cull_mode: Option<wgpu::Face>,
+    depth_stencil: Option<(bool, wgpu::CompareFunction, wgpu::StencilState)>,
+    target_format: TextureFormat,
+    color_component: wgpu::BlendComponent,
+    alpha_component: wgpu::BlendComponent,
+    color_mask: wgpu::ColorWrites,
+    sample_count: u32,
 }
 
 #[derive(Clone)]
@@ -183,6 +204,8 @@ impl CurrentPipeline {
             target_format: TextureFormat::Rgba8Unorm,
 
             sampler_configs: [SamplerConfig::default(); 8],
+
+            pipeline_cache: RefCell::new(LruCache::new(NonZeroUsize::new(64).unwrap())),
         }
     }
 
@@ -399,25 +422,14 @@ impl CurrentPipeline {
             }
         }
 
-        let compiled_shaders = self.shaders.as_ref().expect("Missing shaders!").compile(
-            descriptors,
-            ShaderCompileData {
-                vertex_attributes: agal_attributes,
-                texture_infos,
-            },
-        )?;
+        let shaders = self.shaders.as_ref().expect("Missing shaders!");
+        let compile_data = ShaderCompileData {
+            vertex_attributes: agal_attributes,
+            texture_infos,
+        };
+        let compiled_shaders = shaders.compile(descriptors, compile_data.clone())?;
 
         self.dirty.set(false);
-
-        let pipeline_layout_label = create_debug_label!("Pipeline layout");
-        let pipeline_layout =
-            descriptors
-                .device
-                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                    label: pipeline_layout_label.as_deref(),
-                    bind_group_layouts: &[Some(&compiled_shaders.bind_group_layout)],
-                    immediate_size: 0,
-                });
 
         let bind_group = descriptors
             .device
@@ -548,6 +560,52 @@ impl CurrentPipeline {
             })
             .collect::<Vec<_>>();
 
+        let key = PipelineKey {
+            shaders: Rc::as_ptr(shaders) as usize,
+            compile_data,
+            vertex_buffers: wgpu_vertex_buffers
+                .iter()
+                .flatten()
+                .map(|layout| {
+                    (
+                        layout.array_stride,
+                        layout
+                            .attributes
+                            .iter()
+                            .map(|a| (a.format, a.offset, a.shader_location))
+                            .collect(),
+                    )
+                })
+                .collect(),
+            cull_mode,
+            depth_stencil: depth_stencil.as_ref().map(|ds| {
+                (
+                    ds.depth_write_enabled.unwrap_or(false),
+                    ds.depth_compare.unwrap_or(wgpu::CompareFunction::Always),
+                    ds.stencil.clone(),
+                )
+            }),
+            target_format: self.target_format,
+            color_component: self.color_component,
+            alpha_component: self.alpha_component,
+            color_mask: self.color_mask,
+            sample_count: self.sample_count,
+        };
+
+        if let Some((pipeline, _)) = self.pipeline_cache.borrow_mut().get(&key) {
+            return Ok(Some((pipeline.clone(), bind_group)));
+        }
+
+        let pipeline_layout_label = create_debug_label!("Pipeline layout");
+        let pipeline_layout =
+            descriptors
+                .device
+                .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: pipeline_layout_label.as_deref(),
+                    bind_group_layouts: &[Some(&compiled_shaders.bind_group_layout)],
+                    immediate_size: 0,
+                });
+
         let compiled = descriptors
             .device
             .create_render_pipeline(&RenderPipelineDescriptor {
@@ -588,6 +646,9 @@ impl CurrentPipeline {
                 multiview_mask: None,
                 cache: None,
             });
+        self.pipeline_cache
+            .borrow_mut()
+            .put(key, (compiled.clone(), shaders.clone()));
         Ok(Some((compiled, bind_group)))
     }
 
