@@ -90,6 +90,11 @@ package {
                 trace("sys thrown", err2.message, sys.steps);
             }
             trace("fact", sys.fact(10), sys.fact(1));
+            var m:Number = 0;
+            for (i = 0; i < 40; i++) {
+                m = sys.mathy(i - 20.5, i * 0.25);
+            }
+            trace("math", m, sys.mathy(-0, 0), sys.mathy(NaN, 1), sys.same(a, a), sys.same(a, b), sys.same(null, b));
         }
     }
 }
@@ -205,6 +210,17 @@ class Sys {
         }
         check();
         return total;
+    }
+
+    public function mathy(x:Number, y:Number):Number {
+        var r:Number = Math.sqrt(Math.abs(x)) + Math.floor(x) * Math.ceil(y);
+        r += Math.atan2(y, x) + Math.max(x, y) - Math.min(x, -y) + Math.round(x * 0.3);
+        r += Math.sin(x) * Math.cos(y) + Math.pow(Math.abs(y), 1.5);
+        return r;
+    }
+
+    public function same(a:Body, b:Body):Boolean {
+        return a == b || (a != null && a === b.next);
     }
 
     public function fact(n:int):Number {

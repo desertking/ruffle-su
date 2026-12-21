@@ -29,6 +29,11 @@ pub fn su_jit_call(handle: f64, disp: u32, result_kind: u32) -> f64 {
 }
 
 #[wasm_bindgen]
+pub fn su_jit_native(id: u32) -> f64 {
+    ruffle_core::helper_native(id)
+}
+
+#[wasm_bindgen]
 pub fn su_jit_status() -> i32 {
     ruffle_core::helper_status()
 }
@@ -55,6 +60,7 @@ fn helper_imports() -> Option<Object> {
         ("g", "su_jit_arg"),
         ("i", "su_jit_call"),
         ("j", "su_jit_status"),
+        ("k", "su_jit_native"),
     ] {
         let f = Reflect::get(&exports, &JsValue::from_str(name)).ok()?;
         if !f.is_function() {

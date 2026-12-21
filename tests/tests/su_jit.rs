@@ -43,7 +43,11 @@ fn new_backend() -> Box<dyn ruffle_core::JitBackend> {
         })
         .expect("link i")
         .func_wrap("h", "j", || -> i32 { ruffle_core::helper_status() })
-        .expect("link j");
+        .expect("link j")
+        .func_wrap("h", "k", |id: i32| -> f64 {
+            ruffle_core::helper_native(id as u32)
+        })
+        .expect("link k");
     Box::new(WasmiJit {
         engine,
         linker,

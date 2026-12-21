@@ -175,6 +175,8 @@ thread_local! {
         })
     };
     static DEOPTS: Cell<u32> = const { Cell::new(0) };
+    static GEN_IP: Cell<usize> = const { Cell::new(0) };
+    static CONSTS: RefCell<Vec<Vec<Object<'static>>>> = const { RefCell::new(Vec::new()) };
 }
 
 fn with_runtime<R>(f: impl FnOnce(&mut Runtime) -> R) -> R {
@@ -270,6 +272,7 @@ pub fn helper_set(handle: f64, slot: u32, value: f64, kind: u32) {
         let value = match kind {
             0 => Value::Number(value),
             1 => Value::Integer(value as i32),
+            4 => Value::from(value as u32),
             2 => {
                 if value < 0.0 {
                     Value::Null
@@ -516,6 +519,11 @@ pub fn try_exec<'gc>(
     objects.clear();
     let this_entry = Entry::new(this);
     objects.push(this_entry);
+    CONSTS.with(|c| {
+        if let Some(list) = c.borrow().get(handle as usize) {
+            objects.extend(list.iter().map(|o| Entry::new(*o)));
+        }
+    });
     let mut args = [0.0f64; 9];
     args[0] = this_entry.base;
     for (i, (arg, param)) in arguments.iter().zip(params.iter()).enumerate() {
@@ -651,6 +659,7 @@ enum Ty<'gc> {
     Num,
     Bool,
     Obj(Class<'gc>),
+    Const(u16),
     Null,
     Undef,
     Mixed,
@@ -661,13 +670,13 @@ impl Ty<'_> {
         matches!(self, Ty::Num | Ty::Bool)
     }
     fn objectish(self) -> bool {
-        matches!(self, Ty::Obj(_) | Ty::Null)
+        matches!(self, Ty::Obj(_) | Ty::Null | Ty::Const(_))
     }
     fn kind(self) -> Option<u32> {
         match self {
             Ty::Num => Some(0),
             Ty::Bool => Some(1),
-            Ty::Obj(_) | Ty::Null => Some(2),
+            Ty::Obj(_) | Ty::Null | Ty::Const(_) => Some(2),
             Ty::Undef => Some(3),
             Ty::Mixed => None,
         }
@@ -691,7 +700,7 @@ enum SlotKind<'gc> {
     Obj(Class<'gc>),
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Debug)]
 struct St<'gc> {
     locals: Vec<Ty<'gc>>,
     stack: Vec<Ty<'gc>>,
@@ -701,19 +710,23 @@ struct Analysis<'gc> {
     entry: Vec<Option<St<'gc>>>,
     slots: Vec<Option<SlotKind<'gc>>>,
     calls: Vec<Option<u32>>,
+    consts: Vec<Object<'gc>>,
     block_starts: Vec<usize>,
     ret: Option<RetKind>,
 }
 
 fn slot_kind<'gc>(
     activation: &mut Activation<'_, 'gc>,
+    consts: &[Object<'gc>],
     receiver: Ty<'gc>,
     slot: usize,
 ) -> Option<SlotKind<'gc>> {
-    let Ty::Obj(class) = receiver else {
-        return None;
+    let vtable = match receiver {
+        Ty::Obj(class) => class.vtable(),
+        Ty::Const(i) => consts.get(i as usize)?.vtable(),
+        _ => return None,
     };
-    let mut pc = class.vtable().slot_class(slot)?;
+    let mut pc = vtable.slot_class(slot)?;
     let slot_class = pc.get_class(activation).ok()??;
     match num_kind(activation, Some(slot_class)) {
         Some(NumKind::Number) => return Some(SlotKind::Number),
@@ -731,6 +744,82 @@ fn slot_kind<'gc>(
     }
 }
 
+type Native = crate::avm2::method::NativeMethodImpl;
+
+fn natives() -> [(Native, u8); 18] {
+    use crate::avm2::globals::math;
+    [
+        (math::abs, 0x99),
+        (math::ceil, 0x9b),
+        (math::floor, 0x9c),
+        (math::sqrt, 0x9f),
+        (math::acos, 0),
+        (math::asin, 0),
+        (math::atan, 0),
+        (math::cos, 0),
+        (math::exp, 0),
+        (math::log, 0),
+        (math::sin, 0),
+        (math::tan, 0),
+        (math::round, 0),
+        (math::atan2, 0),
+        (math::max, 0),
+        (math::min, 0),
+        (math::pow, 0),
+        (math::random, 0),
+    ]
+}
+
+fn native_id(method: Native) -> Option<u32> {
+    natives()
+        .iter()
+        .position(|(f, _)| std::ptr::fn_addr_eq(*f, method))
+        .map(|i| i as u32)
+}
+
+pub fn helper_native(id: u32) -> f64 {
+    let prepared = with_runtime(|rt| {
+        let args: Vec<Value<'static>> = std::mem::take(&mut rt.call_args)
+            .iter()
+            .map(|&(kind, v)| to_value(&rt.objects, kind, v))
+            .collect();
+        (!rt.activation.is_null()).then_some((args, rt.activation))
+    });
+    let Some((args, activation)) = prepared else {
+        with_runtime(|rt| rt.bad = true);
+        return f64::NAN;
+    };
+    let Some(&(f, _)) = natives().get(id as usize) else {
+        with_runtime(|rt| rt.bad = true);
+        return f64::NAN;
+    };
+    let activation = unsafe { &mut *(activation as *mut Activation<'static, 'static>) };
+    match f(
+        activation,
+        Value::Undefined,
+        FunctionArgs::from_slice(&args),
+    ) {
+        Ok(Value::Number(n)) => n,
+        Ok(Value::Integer(i)) => i as f64,
+        _ => {
+            with_runtime(|rt| rt.bad = true);
+            f64::NAN
+        }
+    }
+}
+
+fn identity_comparable<'gc>(activation: &mut Activation<'_, 'gc>, t: Ty<'gc>) -> bool {
+    let Ty::Obj(c) = t else {
+        return t == Ty::Null;
+    };
+    let qname = activation.avm2().classes().qname.inner_class_definition();
+    let defs = activation.avm2().class_defs();
+    !(c.has_class_in_chain(defs.xml)
+        || c.has_class_in_chain(defs.xml_list)
+        || c.has_class_in_chain(qname)
+        || c.has_class_in_chain(defs.namespace))
+}
+
 fn read_ty(kind: SlotKind<'_>) -> Ty<'_> {
     match kind {
         SlotKind::Number | SlotKind::Int | SlotKind::Uint => Ty::Num,
@@ -741,14 +830,68 @@ fn read_ty(kind: SlotKind<'_>) -> Ty<'_> {
 
 fn can_write<'gc>(kind: SlotKind<'gc>, value: Ty<'gc>) -> bool {
     match kind {
-        SlotKind::Number | SlotKind::Int | SlotKind::Bool => value.numeric(),
-        SlotKind::Uint => false,
+        SlotKind::Number | SlotKind::Int | SlotKind::Bool | SlotKind::Uint => value.numeric(),
         SlotKind::Obj(c) => match value {
             Ty::Null => true,
             Ty::Obj(v) => v.has_class_in_chain(c),
             _ => false,
         },
     }
+}
+
+fn liveness(ops: &[Op<'_>], num_locals: usize) -> Vec<Vec<bool>> {
+    let n = ops.len();
+    let mut live = vec![vec![false; num_locals]; n + 1];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for ip in (0..n).rev() {
+            let mut out = vec![false; num_locals];
+            let add = |t: usize, out: &mut Vec<bool>| {
+                if t <= n {
+                    for (o, l) in out.iter_mut().zip(live[t].iter()) {
+                        *o |= *l;
+                    }
+                }
+            };
+            match &ops[ip] {
+                Op::IfTrue { offset } | Op::IfFalse { offset } => {
+                    add(*offset, &mut out);
+                    add(ip + 1, &mut out);
+                }
+                Op::Jump { offset } | Op::PopJump { offset } => add(*offset, &mut out),
+                Op::ReturnValue { .. } | Op::ReturnVoid { .. } => {}
+                _ => add(ip + 1, &mut out),
+            }
+            match &ops[ip] {
+                Op::SetLocal { index } | Op::StoreLocal { index } | Op::Kill { index } => {
+                    if let Some(l) = out.get_mut(*index as usize) {
+                        *l = false;
+                    }
+                }
+                Op::GetLocal { index }
+                | Op::IncLocal { index }
+                | Op::IncLocalI { index }
+                | Op::DecLocal { index }
+                | Op::DecLocalI { index } => {
+                    if let Some(l) = out.get_mut(*index as usize) {
+                        *l = true;
+                    }
+                }
+                Op::GetLocalSlot { local, .. } => {
+                    if let Some(l) = out.get_mut(*local as usize) {
+                        *l = true;
+                    }
+                }
+                _ => {}
+            }
+            if out != live[ip] {
+                live[ip] = out;
+                changed = true;
+            }
+        }
+    }
+    live
 }
 
 fn analyze<'gc>(
@@ -761,6 +904,7 @@ fn analyze<'gc>(
     let mut entry: Vec<Option<St<'gc>>> = vec![None; n];
     let mut slots: Vec<Option<SlotKind<'gc>>> = vec![None; n];
     let mut calls: Vec<Option<u32>> = vec![None; n];
+    let mut consts: Vec<Object<'gc>> = Vec::new();
     let mut leaders = vec![false; n + 1];
     let mut ret: Option<RetKind> = None;
     leaders[0] = true;
@@ -770,7 +914,13 @@ fn analyze<'gc>(
         stack: Vec::new(),
     });
 
-    let fail = |ip: usize, op: &Op<'gc>, why: &str| format!("ip {ip} {op:?}: {why}");
+    let fail = |ip: usize, op: &Op<'gc>, why: &str| {
+        let next: Vec<String> = ops[ip + 1..(ip + 4).min(n)]
+            .iter()
+            .map(|o| format!("{o:?}").chars().take(60).collect())
+            .collect();
+        format!("ip {ip} {op:?}: {why} / next {next:?}")
+    };
 
     while let Some(ip) = work.pop() {
         let mut st = entry[ip].clone().ok_or("no state")?;
@@ -824,15 +974,20 @@ fn analyze<'gc>(
             }
             Op::GetLocalSlot { local, slot } => {
                 need!(local_ok(*local), "local");
-                let k = slot_kind(activation, st.locals[*local as usize], *slot as usize)
-                    .ok_or_else(|| fail(ip, op, "slot type"))?;
+                let k = slot_kind(
+                    activation,
+                    &consts,
+                    st.locals[*local as usize],
+                    *slot as usize,
+                )
+                .ok_or_else(|| fail(ip, op, "slot type"))?;
                 slots[ip] = Some(k);
                 st.stack.push(read_ty(k));
             }
             Op::GetSlot { index } => {
                 let r = pop!();
-                let k =
-                    slot_kind(activation, r, *index).ok_or_else(|| fail(ip, op, "slot type"))?;
+                let k = slot_kind(activation, &consts, r, *index)
+                    .ok_or_else(|| fail(ip, op, "slot type"))?;
                 slots[ip] = Some(k);
                 st.stack.push(read_ty(k));
             }
@@ -841,12 +996,14 @@ fn analyze<'gc>(
             | Op::SetSlotCoerceI { index } => {
                 let v = pop!();
                 let r = pop!();
-                let mut k =
-                    slot_kind(activation, r, *index).ok_or_else(|| fail(ip, op, "slot type"))?;
+                let mut k = slot_kind(activation, &consts, r, *index)
+                    .ok_or_else(|| fail(ip, op, "slot type"))?;
                 if matches!(op, Op::SetSlotCoerceI { .. }) {
                     k = SlotKind::Int;
                 }
-                need!(can_write(k, v), "slot write type");
+                if !can_write(k, v) {
+                    return Err(fail(ip, op, &format!("slot write type {v:?}")));
+                }
                 slots[ip] = Some(k);
             }
             Op::CallMethod {
@@ -896,6 +1053,37 @@ fn analyze<'gc>(
                     st.stack.push(ret_ty);
                 }
             }
+            Op::GetScriptGlobals { script } => {
+                let globals = script
+                    .globals_if_initialized()
+                    .ok_or_else(|| fail(ip, op, "globals not initialized"))?;
+                let index = match consts.iter().position(|c| Object::ptr_eq(*c, globals)) {
+                    Some(i) => i,
+                    None => {
+                        consts.push(globals);
+                        consts.len() - 1
+                    }
+                };
+                calls[ip] = Some(index as u32);
+                st.stack.push(Ty::Const(index as u16));
+            }
+            Op::CallNative {
+                method,
+                num_args,
+                push_return_value,
+            } => {
+                let id = native_id(*method).ok_or_else(|| fail(ip, op, "unknown native"))?;
+                for _ in 0..*num_args {
+                    let t = pop!();
+                    need!(t.numeric(), "native arg");
+                }
+                let r = pop!();
+                need!(r.kind().is_some(), "native receiver");
+                calls[ip] = Some(id);
+                if *push_return_value {
+                    st.stack.push(Ty::Num);
+                }
+            }
             Op::Pop => {
                 pop!();
             }
@@ -922,7 +1110,11 @@ fn analyze<'gc>(
             Op::Equals | Op::StrictEquals => {
                 let b = pop!();
                 let a = pop!();
-                need!(a == Ty::Num && b == Ty::Num, "equals type");
+                let objects_ok = a.objectish()
+                    && b.objectish()
+                    && identity_comparable(activation, a)
+                    && identity_comparable(activation, b);
+                need!((a == Ty::Num && b == Ty::Num) || objects_ok, "equals type");
                 st.stack.push(Ty::Bool);
             }
             Op::LessThan | Op::LessEquals | Op::GreaterThan | Op::GreaterEquals => {
@@ -1053,11 +1245,23 @@ fn analyze<'gc>(
         }
     }
 
+    let live = liveness(ops, num_locals);
+    for (ip, state) in entry.iter_mut().enumerate() {
+        if let Some(state) = state {
+            for (i, t) in state.locals.iter_mut().enumerate() {
+                if *t == Ty::Mixed && !live[ip][i] {
+                    *t = Ty::Undef;
+                }
+            }
+        }
+    }
+
     let block_starts: Vec<usize> = (0..n).filter(|&i| leaders[i]).collect();
     Ok(Analysis {
         entry,
         slots,
         calls,
+        consts,
         block_starts,
         ret,
     })
@@ -1171,7 +1375,8 @@ const F_DEOPT_VAL: u32 = 4;
 const F_ARG: u32 = 5;
 const F_CALL: u32 = 6;
 const F_STATUS: u32 = 7;
-const F_TOI32: u32 = 8;
+const F_NATIVE: u32 = 8;
+const F_TOI32: u32 = 9;
 
 struct Layout {
     slot_base: u32,
@@ -1213,6 +1418,7 @@ fn emit_null_check(
 ) -> Option<()> {
     match ty {
         Ty::Null => emit_deopt(c, l, ip, st),
+        Ty::Const(_) => Some(()),
         Ty::Obj(_) => {
             c.get(local).f64c(0.0).op(0x63).op(0x04).op(0x40);
             emit_deopt(c, l, ip, st)?;
@@ -1483,6 +1689,7 @@ fn generate(
             };
         let mut in_sync = false;
         for ip in start..end {
+            GEN_IP.with(|g| g.set(ip));
             let Some(st) = &an.entry[ip] else {
                 in_sync = false;
                 continue;
@@ -1666,7 +1873,10 @@ fn generate(
                             }
                             3
                         }
-                        SlotKind::Uint => return None,
+                        SlotKind::Uint => {
+                            c.get(slot(d - 1)).toi32().op(0xb8);
+                            4
+                        }
                     };
                     c.i32c(kind).op(0x10).u32(F_SET);
                     let s = *index as u32;
@@ -1708,6 +1918,43 @@ fn generate(
                     c.f64c(0.0).op(0x0f);
                     c.op(0x0b);
                     vc.loads.clear();
+                    vc.pop(n + 1);
+                    if *push_return_value {
+                        vc.push_fresh(1);
+                    }
+                    continue;
+                }
+                Op::GetScriptGlobals { .. } => {
+                    let i = an.calls[ip]?;
+                    let base = Gc::as_ptr(an.consts.get(i as usize)?.gc_base()) as usize as f64;
+                    c.f64c(base).set(slot(d));
+                }
+                Op::CallNative {
+                    num_args,
+                    push_return_value,
+                    ..
+                } => {
+                    let id = an.calls[ip]?;
+                    let n = *num_args as usize;
+                    let recv = d - 1 - n;
+                    let inline = natives().get(id as usize)?.1;
+                    if inline != 0 && n == 1 {
+                        c.get(slot(recv + 1)).op(inline);
+                    } else {
+                        for k in 0..n {
+                            let t = st.stack[recv + 1 + k];
+                            c.i32c(t.kind()? as i32)
+                                .get(slot(recv + 1 + k))
+                                .op(0x10)
+                                .u32(F_ARG);
+                        }
+                        c.i32c(id as i32).op(0x10).u32(F_NATIVE);
+                    }
+                    if *push_return_value {
+                        c.set(slot(recv));
+                    } else {
+                        c.op(0x1a);
+                    }
                     vc.pop(n + 1);
                     if *push_return_value {
                         vc.push_fresh(1);
@@ -1897,7 +2144,7 @@ fn generate(
 
     let mut module = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
     let mut types = Code { bytes: Vec::new() };
-    types.u32(8);
+    types.u32(9);
     types.op(0x60).u32(1).op(F64).u32(1).op(I32);
     types.op(0x60).u32(wasm_params);
     for _ in 0..wasm_params {
@@ -1910,9 +2157,10 @@ fn generate(
     types.op(0x60).u32(2).op(I32).op(F64).u32(0);
     types.op(0x60).u32(3).op(F64).op(I32).op(I32).u32(1).op(F64);
     types.op(0x60).u32(0).u32(1).op(I32);
+    types.op(0x60).u32(1).op(I32).u32(1).op(F64);
     section(&mut module, 1, &types.bytes);
     let mut imports = Code { bytes: Vec::new() };
-    imports.u32(if mem.is_some() { 9 } else { 8 });
+    imports.u32(if mem.is_some() { 10 } else { 9 });
     for (name, ty) in [
         (b'a', 2u32),
         (b'b', 2),
@@ -1922,6 +2170,7 @@ fn generate(
         (b'g', 5),
         (b'i', 6),
         (b'j', 7),
+        (b'k', 8),
     ] {
         imports.u32(1).op(b'h').u32(1).op(name).op(0x00).u32(ty);
     }
@@ -1937,7 +2186,7 @@ fn generate(
     }
     section(&mut module, 2, &imports.bytes);
     section(&mut module, 3, &[2, 0, 1]);
-    section(&mut module, 7, &[1, 1, b'f', 0x00, 9]);
+    section(&mut module, 7, &[1, 1, b'f', 0x00, 10]);
     let helper = toi32_body();
     let mut code = Code { bytes: Vec::new() };
     code.u32(2);
@@ -2003,7 +2252,10 @@ fn compile<'gc>(method: Method<'gc>, activation: &mut Activation<'_, 'gc>) -> Op
         }
     };
     let ret = an.ret?;
-    let makes_calls = an.calls.iter().any(|c| c.is_some());
+    let makes_calls = ops
+        .iter()
+        .zip(an.calls.iter())
+        .any(|(op, c)| c.is_some() && matches!(op, Op::CallMethod { .. }));
     let max_stack = an
         .entry
         .iter()
@@ -2018,7 +2270,14 @@ fn compile<'gc>(method: Method<'gc>, activation: &mut Activation<'_, 'gc>) -> Op
         None
     };
     let Some(wasm) = generate(ops, &an, num_params, num_locals, max_stack, layout.as_ref()) else {
-        tracing::debug!("su-jit: reject {}: codegen", name());
+        let ip = GEN_IP.with(|g| g.get());
+        tracing::debug!(
+            "su-jit: reject {}: codegen at ip {} {:?} {:?}",
+            name(),
+            ip,
+            ops.get(ip),
+            an.entry.get(ip)
+        );
         return None;
     };
     let handle = BACKEND.with(|b| {
@@ -2033,6 +2292,13 @@ fn compile<'gc>(method: Method<'gc>, activation: &mut Activation<'_, 'gc>) -> Op
             r.resize(handle as usize + 1, (RetKind::Void, false));
         }
         r[handle as usize] = (ret, makes_calls);
+    });
+    CONSTS.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() <= handle as usize {
+            c.resize(handle as usize + 1, Vec::new());
+        }
+        c[handle as usize] = an.consts.iter().map(|o| erase(*o)).collect();
     });
     Some(handle)
 }
