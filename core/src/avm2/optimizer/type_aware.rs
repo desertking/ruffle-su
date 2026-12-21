@@ -831,6 +831,9 @@ fn abstract_interpret_ops<'gc>(
         }
 
         match op.get() {
+            Op::GetLocalSlot { .. } => {
+                stack.push_any(activation)?;
+            }
             Op::CoerceA => {
                 // This does actually inhibit optimizations in FP
                 stack.pop(activation)?;
