@@ -1088,6 +1088,41 @@ pub fn copy_pixels<'gc>(
         return;
     }
 
+    let blend = (source_transparency && !transparency) || merge_alpha;
+    if target.gpu_dirty_region().is_some()
+        && !target.ptr_eq(source_bitmap)
+        && (blend || !source_transparency)
+    {
+        let offset = Matrix::translate(
+            Twips::from_pixels_i32(dest_region.x_min as i32 - source_region.x_min as i32),
+            Twips::from_pixels_i32(dest_region.y_min as i32 - source_region.y_min as i32),
+        );
+        let clip = Rectangle {
+            x_min: Twips::from_pixels_i32(dest_region.x_min as i32),
+            y_min: Twips::from_pixels_i32(dest_region.y_min as i32),
+            x_max: Twips::from_pixels_i32(dest_region.x_max as i32),
+            y_max: Twips::from_pixels_i32(dest_region.y_max as i32),
+        };
+        let quality = context.stage.quality();
+        if draw(
+            context,
+            target,
+            IBitmapDrawable::BitmapData(source_bitmap),
+            Transform {
+                matrix: offset,
+                ..Default::default()
+            },
+            false,
+            BlendMode::Normal,
+            Some(clip),
+            quality,
+        )
+        .is_ok()
+        {
+            return;
+        }
+    }
+
     copy_on_cpu(
         context.gc(),
         context.renderer,
@@ -1095,7 +1130,7 @@ pub fn copy_pixels<'gc>(
         target,
         source_region,
         dest_region,
-        (source_transparency && !transparency) || merge_alpha,
+        blend,
     );
 }
 
