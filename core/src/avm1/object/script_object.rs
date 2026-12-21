@@ -8,6 +8,7 @@ use crate::avm1::{ObjectPtr, Value};
 use crate::context::UpdateContext;
 use crate::display_object::{DisplayObject, TDisplayObject as _};
 use crate::ecma_conversions::f64_to_wrapping_i32;
+use crate::string::WStr;
 use crate::string::{AvmString, StringContext};
 use core::{fmt, mem};
 use gc_arena::lock::RefLock;
@@ -16,6 +17,15 @@ use ruffle_macros::istr;
 use std::cell::Ref;
 
 use super::super_object::SuperObject;
+
+pub(super) enum LocalProperty<'gc> {
+    Getter {
+        property_id: u32,
+        getter: Object<'gc>,
+    },
+    Stored(Value<'gc>),
+    Missing,
+}
 
 #[derive(Clone, Collect)]
 #[collect(no_drop)]
@@ -384,33 +394,71 @@ impl<'gc> Object<'gc> {
         }
     }
 
-    /// Call a property getter defined on this object.
-    ///
-    /// Returns the value returned by the getter if the getter was present and
-    /// called.
-    pub(super) fn call_getter(
+    pub(super) fn lookup_local_hashed(
         self,
         name: AvmString<'gc>,
-        this: Value<'gc>,
+        hash: u64,
         activation: &mut Activation<'_, 'gc>,
-    ) -> Result<Option<Value<'gc>>, Error<'gc>> {
-        // TODO(moulins): is this special case necessary?
+    ) -> LocalProperty<'gc> {
         if let Some(zuper) = self.as_super_object() {
-            return zuper.this().call_getter(name, this, activation);
+            return match zuper.this().lookup_local_hashed(name, hash, activation) {
+                getter @ LocalProperty::Getter { .. } => getter,
+                _ => LocalProperty::Missing,
+            };
         }
 
-        let (property_id, getter) = self
+        let found = self
             .0
             .borrow()
             .properties
-            .get(name, activation.is_case_sensitive())
+            .get_hashed(&name, hash, activation.is_case_sensitive())
             .filter(|property| property.allow_swf_version(activation.swf_version()))
-            .map_or((0, None), |v| (v.id(), v.getter()));
+            .map(|property| (property.id(), property.getter(), property.data()));
 
-        if let Some(getter) = getter
-            && let Some(exec) = getter.as_function()
-        {
-            Ok(Some(exec.exec(
+        match found {
+            Some((property_id, Some(getter), _)) if getter.as_function().is_some() => {
+                LocalProperty::Getter {
+                    property_id,
+                    getter,
+                }
+            }
+            Some((_, _, data)) => LocalProperty::Stored(data),
+            None => {
+                let dobj = self.0.borrow().native.as_display_object();
+                dobj.and_then(|dobj| stage_object::get_property(dobj, name, activation))
+                    .map_or(LocalProperty::Missing, LocalProperty::Stored)
+            }
+        }
+    }
+
+    pub(super) fn proto_hashed(
+        self,
+        proto_hash: u64,
+        activation: &mut Activation<'_, 'gc>,
+    ) -> Value<'gc> {
+        if let Some(zuper) = self.as_super_object() {
+            return zuper.proto(activation);
+        }
+
+        self.0
+            .borrow()
+            .properties
+            .get_hashed(
+                WStr::from_units(b"__proto__"),
+                proto_hash,
+                activation.is_case_sensitive(),
+            )
+            .map_or(Value::Undefined, |property| property.data())
+    }
+
+    pub(super) fn exec_getter(
+        getter: Object<'gc>,
+        property_id: u32,
+        this: Value<'gc>,
+        activation: &mut Activation<'_, 'gc>,
+    ) -> Result<Value<'gc>, Error<'gc>> {
+        match getter.as_function() {
+            Some(exec) => exec.exec(
                 ExecutionName::Static("[Getter]"),
                 activation,
                 this,
@@ -418,9 +466,8 @@ impl<'gc> Object<'gc> {
                 &[],
                 ExecutionReason::PropertyCall { property_id },
                 getter,
-            )?))
-        } else {
-            Ok(None)
+            ),
+            None => Ok(Value::Undefined),
         }
     }
 
