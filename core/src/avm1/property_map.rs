@@ -7,8 +7,9 @@
 use crate::string::{AvmString, WStr, utils as string_utils};
 use fnv::FnvBuildHasher;
 use gc_arena::Collect;
+use indexmap::map::RawEntryApiV1;
 use indexmap::{Equivalent, IndexMap};
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher};
 
 type FnvIndexMap<K, V> = IndexMap<K, V, FnvBuildHasher>;
 
@@ -68,6 +69,19 @@ impl<'gc, V> PropertyMap<'gc, V> {
         } else {
             self.0.get(&CaseInsensitive(key.as_ref()))
         }
+    }
+
+    pub fn get_hashed(&self, key: &WStr, hash: u64, case_sensitive: bool) -> Option<&V> {
+        let entry = if case_sensitive {
+            self.0
+                .raw_entry_v1()
+                .from_hash(hash, |k| CaseSensitive(key).equivalent(k))
+        } else {
+            self.0
+                .raw_entry_v1()
+                .from_hash(hash, |k| CaseInsensitive(key).equivalent(k))
+        };
+        entry.map(|(_, v)| v)
     }
 
     /// Gets a mutable reference to the value for the specified property.
@@ -152,6 +166,10 @@ impl<V> VacantEntry<'_, '_, V> {
     pub fn insert(self, value: V) {
         self.map.insert(PropertyName(self.key), value);
     }
+}
+
+pub fn hash_key(key: &WStr) -> u64 {
+    FnvBuildHasher::default().hash_one(CaseInsensitive(key))
 }
 
 /// Wraps a str-like type, causing the hash map to use a case insensitive hash and equality.
