@@ -73,6 +73,7 @@ pub struct WgpuContext3D {
     vertex_attributes: [Option<VertexAttributeInfo>; MAX_VERTEX_ATTRIBUTES],
 
     buffer_command_encoder: CommandEncoder,
+    pending_draws: u32,
     // We may re-create `render_pass` multiple times while processing
     // `commands`. If we do, then we only want to perform a clear if there
     // was an explicit `Clear` command. Otherwise, we want to preserve the
@@ -162,6 +163,7 @@ impl WgpuContext3D {
             front_buffer_resolve_texture_view: None,
 
             buffer_command_encoder,
+            pending_draws: 0,
             clear_color: None,
             seen_clear_command: false,
             scissor_rectangle: None,
@@ -204,10 +206,25 @@ impl WgpuContext3D {
             .update_target_format(TextureFormat::Rgba8Unorm);
     }
 
-    fn make_render_pass<'a>(
-        &'a mut self,
-        command_encoder: &'a mut CommandEncoder,
-    ) -> RenderPass<'a> {
+    fn submit_pending(&mut self) {
+        if self.pending_draws == 0 {
+            return;
+        }
+        self.pending_draws = 0;
+        self.buffer_staging_belt.finish();
+        let new_encoder =
+            self.descriptors
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: create_debug_label!("Buffer command encoder").as_deref(),
+                });
+        let finished_encoder = std::mem::replace(&mut self.buffer_command_encoder, new_encoder);
+        self.descriptors.queue.submit([finished_encoder.finish()]);
+        self.buffer_staging_belt.recall();
+    }
+
+    fn make_render_pass(&mut self) -> RenderPass<'_> {
+        let command_encoder = &mut self.buffer_command_encoder;
         // Subsequent draw calls (without an intermediate 'clear()' call)
         // will use a clear color of None. This ensures that by itself,
         // re-creating the render pass has no effect on the output
@@ -347,12 +364,17 @@ pub struct VertexAttributeInfo {
     buffer: Rc<VertexBufferWrapper>,
 }
 
+const MAX_PENDING_DRAWS: u32 = 256;
+
 impl Context3D for WgpuContext3D {
     fn profile(&self) -> Context3DProfile {
         self.profile
     }
     fn bitmap_handle(&self) -> BitmapHandle {
         self.front_buffer_raw_texture_handle.clone()
+    }
+    fn flush(&mut self) {
+        self.submit_pending();
     }
     fn back_buffer_handle(&self) -> Option<BitmapHandle> {
         self.back_buffer_size
@@ -903,30 +925,12 @@ impl Context3D for WgpuContext3D {
                     );
                 }
 
-                self.buffer_staging_belt.finish();
-                let new_encoder = self.descriptors.device.create_command_encoder(
-                    &wgpu::CommandEncoderDescriptor {
-                        label: create_debug_label!("Buffer command encoder").as_deref(),
-                    },
-                );
-                let finished_buffer_command_encoder =
-                    std::mem::replace(&mut self.buffer_command_encoder, new_encoder);
-
-                // Note - we need to unconditionally re-create the render pass, since we had to submit the
-                // buffer command encoder above.
-
                 if let Some((new_pipeline, new_bind_group)) = new_pipeline {
                     self.compiled_pipeline = Some(new_pipeline);
                     self.bind_group = Some(new_bind_group);
                 }
 
-                let mut render_command_encoder = self.descriptors.device.create_command_encoder(
-                    &wgpu::CommandEncoderDescriptor {
-                        label: create_debug_label!("Render command encoder").as_deref(),
-                    },
-                );
-
-                let mut render_pass = self.make_render_pass(&mut render_command_encoder);
+                let mut render_pass = self.make_render_pass();
 
                 render_pass
                     .set_index_buffer(index_buffer.buffer.slice(..), wgpu::IndexFormat::Uint16);
@@ -935,15 +939,12 @@ impl Context3D for WgpuContext3D {
                     render_pass.draw_indexed(indices, 0, 0..1);
                 }
 
-                // A `RenderPass` needs to hold references to several fields in `self`, so we can't
-                // easily re-use it across multiple `DrawTriangles` calls.
                 drop(render_pass);
 
-                self.descriptors.queue.submit([
-                    finished_buffer_command_encoder.finish(),
-                    render_command_encoder.finish(),
-                ]);
-                self.buffer_staging_belt.recall();
+                self.pending_draws += 1;
+                if self.pending_draws >= MAX_PENDING_DRAWS {
+                    self.submit_pending();
+                }
             }
 
             Context3DCommand::SetVertexBufferAt {
@@ -1247,6 +1248,7 @@ impl Context3D for WgpuContext3D {
 
     #[instrument(level = "debug", skip_all)]
     fn present(&mut self) {
+        self.submit_pending();
         std::mem::swap(
             &mut self.back_buffer_raw_texture_handle,
             &mut self.front_buffer_raw_texture_handle,

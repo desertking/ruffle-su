@@ -239,7 +239,10 @@ pub fn draw_to_bitmap_data<'gc>(
             .unwrap();
 
         // Before the back buffer is configured, Flash silently does nothing.
-        let Some(source_handle) = context.with_context_3d(|ctx| ctx.back_buffer_handle()) else {
+        let Some(source_handle) = context.with_context_3d(|ctx| {
+            ctx.flush();
+            ctx.back_buffer_handle()
+        }) else {
             return Ok(Value::Undefined);
         };
 
