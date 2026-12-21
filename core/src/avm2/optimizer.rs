@@ -59,6 +59,8 @@ pub fn optimize<'gc>(
 
     peephole::postprocess_peephole(code_slice, &jump_targets);
 
+    peephole::fuse_peephole(code_slice, &jump_targets);
+
     dce::eliminate_dead_code(code_slice, &jump_targets);
 
     nop_remover::remove_nops(code, method_exceptions);
