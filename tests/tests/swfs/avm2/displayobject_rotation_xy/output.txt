@@ -6,3 +6,4 @@ set -120: rotationX=120 rotationY=-120
 set 0: rotationX=0 rotationY=0
 scaleX=1 scaleY=1 rotation=0 x=0
 tween reached -90 after 9 steps
+after matrix reset: rotationX=0 rotationY=0

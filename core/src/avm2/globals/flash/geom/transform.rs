@@ -83,6 +83,8 @@ pub fn set_matrix<'gc>(
 
     let matrix = object_to_matrix(obj);
     dobj.set_matrix(matrix);
+    dobj.set_rotation_x_3d(0.0);
+    dobj.set_rotation_y_3d(0.0);
     dobj.set_transformed_by_script(true);
     if let Some(parent) = dobj.parent() {
         // Self-transform changes are automatically handled,
@@ -324,6 +326,8 @@ pub fn set_matrix_3d<'gc>(
     };
 
     display_object.set_matrix(matrix);
+    display_object.set_rotation_x_3d(0.0);
+    display_object.set_rotation_y_3d(0.0);
     display_object.set_z(tz as f64);
     display_object.base().set_has_matrix3d_stub(has_matrix3d);
 
