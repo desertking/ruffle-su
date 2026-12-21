@@ -67,36 +67,52 @@ impl FsCommandProvider for JavascriptInterface {
     }
 }
 
+const MAX_EXTERNAL_VALUE_DEPTH: usize = 256;
+
 pub fn js_to_external_value(js: &JsValue) -> ExternalValue {
+    let mut ancestors = Vec::new();
+    convert_js_value(js, &mut ancestors).unwrap_or(ExternalValue::Undefined)
+}
+
+fn convert_js_value(js: &JsValue, ancestors: &mut Vec<JsValue>) -> Option<ExternalValue> {
     if let Some(value) = js.as_f64() {
-        ExternalValue::Number(value)
+        return Some(ExternalValue::Number(value));
     } else if let Some(value) = js.as_string() {
-        ExternalValue::String(value)
+        return Some(ExternalValue::String(value));
     } else if let Some(value) = js.as_bool() {
-        ExternalValue::Bool(value)
-    } else if let Some(array) = js.dyn_ref::<Array>() {
-        let values: Vec<_> = array
-            .values()
-            .into_iter()
-            .flatten()
-            .map(|v| js_to_external_value(&v))
-            .collect();
-        ExternalValue::List(values)
+        return Some(ExternalValue::Bool(value));
     } else if js.is_null() {
-        ExternalValue::Null
+        return Some(ExternalValue::Null);
     } else if js.is_undefined() {
-        ExternalValue::Undefined
+        return Some(ExternalValue::Undefined);
+    }
+
+    if ancestors.len() >= MAX_EXTERNAL_VALUE_DEPTH
+        || ancestors.iter().any(|ancestor| Object::is(ancestor, js))
+    {
+        return None;
+    }
+
+    ancestors.push(js.clone());
+    let result = if let Some(array) = js.dyn_ref::<Array>() {
+        let mut values = Vec::with_capacity(array.length() as usize);
+        for value in array.values().into_iter().flatten() {
+            values.push(convert_js_value(&value, ancestors)?);
+        }
+        Some(ExternalValue::List(values))
     } else {
         let mut values = BTreeMap::new();
         for entry in Object::entries(&Object::from(js.to_owned())).values() {
             if let Ok(entry) = entry.and_then(|v| v.dyn_into::<Array>())
                 && let Some(key) = entry.get(0).as_string()
             {
-                values.insert(key, js_to_external_value(&entry.get(1)));
+                values.insert(key, convert_js_value(&entry.get(1), ancestors)?);
             }
         }
-        ExternalValue::Object(values)
-    }
+        Some(ExternalValue::Object(values))
+    };
+    ancestors.pop();
+    result
 }
 
 pub fn external_to_js_value(external: ExternalValue) -> JsValue {
