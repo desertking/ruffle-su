@@ -26,6 +26,7 @@ use std::cell::{Ref, RefMut};
 use swf::{BlendMode, ColorTransform, Fixed8, Fixed16, Rectangle, Twips};
 
 mod copy_on_cpu;
+mod draw_on_cpu;
 
 fn region_contains(outer: PixelRegion, inner: PixelRegion) -> bool {
     inner.is_empty()
@@ -1831,6 +1832,26 @@ pub fn draw<'gc>(
                 }
                 return Ok(());
             }
+        }
+
+        let cpu_blend = match blend_mode {
+            BlendMode::Normal | BlendMode::Layer => Some(draw_on_cpu::CpuBlend::Normal),
+            BlendMode::Add => Some(draw_on_cpu::CpuBlend::Add),
+            _ => None,
+        };
+        if let Some(cpu_blend) = cpu_blend
+            && draw_on_cpu::draw_transformed_on_cpu(
+                context,
+                *source,
+                target,
+                transform.matrix,
+                &transform.color_transform,
+                cpu_blend,
+                smoothing,
+                clip_rect,
+            )
+        {
+            return Ok(());
         }
     }
 
