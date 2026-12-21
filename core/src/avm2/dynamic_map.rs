@@ -26,6 +26,25 @@ pub enum DynamicKey<'gc> {
     Object(Object<'gc>),
 }
 
+pub trait DynamicMapKey: Eq + Hash {
+    fn map_hash(&self, hasher: &FnvBuildHasher) -> u64 {
+        hasher.hash_one(self)
+    }
+}
+
+impl DynamicMapKey for &'static str {}
+
+impl DynamicMapKey for DynamicKey<'_> {
+    fn map_hash(&self, hasher: &FnvBuildHasher) -> u64 {
+        match self {
+            DynamicKey::Uint(index) => {
+                u64::from(*index) | (hasher.hash_one(index) & 0xFE00_0000_0000_0000)
+            }
+            _ => hasher.hash_one(self),
+        }
+    }
+}
+
 /// A HashMap designed for dynamic properties on an object.
 ///
 /// Uses `HashTable` directly to expose stable bucket indices, which are
@@ -44,15 +63,15 @@ pub struct DynamicMap<K, V> {
     real_index: Cell<usize>,
 }
 
-impl<K: Eq + Hash, V> Default for DynamicMap<K, V> {
+impl<K: DynamicMapKey, V> Default for DynamicMap<K, V> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<K: Eq + Hash, V> DynamicMap<K, V> {
+impl<K: DynamicMapKey, V> DynamicMap<K, V> {
     fn hash_key(&self, key: &K) -> u64 {
-        self.hasher.hash_one(key)
+        key.map_hash(&self.hasher)
     }
 
     pub fn new() -> Self {
@@ -118,7 +137,7 @@ impl<K: Eq + Hash, V> DynamicMap<K, V> {
 
         match self
             .table
-            .entry(hash, |(k, _)| *k == key, |(k, _)| self.hasher.hash_one(k))
+            .entry(hash, |(k, _)| *k == key, |(k, _)| k.map_hash(&self.hasher))
         {
             Entry::Occupied(mut occupied) => {
                 // NOTE: When inserting a new value into an already-occupied entry,
