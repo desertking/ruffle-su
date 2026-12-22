@@ -405,8 +405,7 @@ impl<'gc> MovieClip<'gc> {
         ));
         write.tag_stream_pos.set(0);
         write.flags.set(MovieClipFlags::PLAYING);
-        write.current_frame.set(0);
-        write.timeline_changed();
+        write.set_current_frame(0);
         write.audio_stream.take();
     }
 
@@ -854,6 +853,9 @@ impl<'gc> MovieClip<'gc> {
     pub fn set_has_pending_script(self, value: bool) {
         self.0.has_pending_script.set(value);
         self.0.timeline_changed();
+        if value {
+            self.base().mark_frame_work_pending();
+        }
     }
 
     pub fn last_queued_script_frame(self) -> Option<FrameNumber> {
@@ -862,6 +864,9 @@ impl<'gc> MovieClip<'gc> {
 
     pub fn set_last_queued_script_frame(self, frame: Option<FrameNumber>) {
         self.0.last_queued_script_frame.set(frame);
+        if frame.is_none() {
+            self.base().mark_frame_work_pending();
+        }
     }
 
     pub fn set_programmatically_played(self) {
@@ -949,6 +954,7 @@ impl<'gc> MovieClip<'gc> {
                 // the current frame, the goto is properly queued.
 
                 self.0.queued_goto.set(Some(goto_info));
+                self.base().mark_frame_work_pending();
 
                 // In SWFv9, the goto doesn't run a nested frame, so if we have
                 // a frame script on that frame, add ourselves to the frame
@@ -1186,8 +1192,7 @@ impl<'gc> MovieClip<'gc> {
 
     /// This sets the current frame of this MovieClip to a given number.
     pub fn set_current_frame(self, current_frame: FrameNumber) {
-        self.0.current_frame.set(current_frame);
-        self.0.timeline_changed();
+        self.0.set_current_frame(current_frame);
     }
 
     /// The amount of frames loaded in this movieclip.
@@ -1712,8 +1717,7 @@ impl<'gc> MovieClip<'gc> {
             // when rewinding. We don't actually remove children yet because
             // otherwise AS3 can observe byproducts of the rewinding process.
             self.0.tag_stream_pos.set(0);
-            self.0.current_frame.set(0);
-            self.0.timeline_changed();
+            self.0.set_current_frame(0);
 
             true
         } else {
@@ -1918,8 +1922,7 @@ impl<'gc> MovieClip<'gc> {
                 self.movie().is_action_script_3(),
             );
         } else {
-            self.0.current_frame.set(clamped_frame);
-            self.0.timeline_changed();
+            self.0.set_current_frame(clamped_frame);
         }
 
         // Finally, run frames for children that are placed on this frame.
@@ -2237,8 +2240,7 @@ impl<'gc> MovieClip<'gc> {
             //
             // We also have to reset the frame number as this emits AS3 events.
             let to_frame = self.current_frame();
-            self.0.current_frame.set(from_frame);
-            self.0.timeline_changed();
+            self.0.set_current_frame(from_frame);
 
             let child = self.child_by_depth(depth);
             if let Some(child) = child {
@@ -2251,8 +2253,7 @@ impl<'gc> MovieClip<'gc> {
                 removed_frame_scripts.push(child);
             }
 
-            self.0.current_frame.set(to_frame);
-            self.0.timeline_changed();
+            self.0.set_current_frame(to_frame);
         }
         Ok(())
     }
@@ -2706,6 +2707,7 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
     }
 
     fn enter_frame(self, context: &mut UpdateContext<'gc>) {
+        self.base().set_frame_work_pending_self(true);
         let skip_frame = self.base().should_skip_next_enter_frame();
         //Child removals from looping gotos appear to resolve in reverse order.
         for child in self.iter_render_list().rev() {
@@ -2821,7 +2823,8 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
                             | DisplayObject::EditText(_)
                             | DisplayObject::Bitmap(_)
                             | DisplayObject::Video(_)
-                    ) {
+                    ) || !child.base().frame_work_pending()
+                    {
                         continue;
                     }
 
@@ -2838,13 +2841,28 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
     }
 
     fn run_frame_scripts(self, context: &mut UpdateContext<'gc>) {
+        self.base().set_frame_work_pending_self(false);
         self.run_local_frame_scripts(context);
 
+        let mut keep_pending = false;
         for child in self.iter_render_list() {
-            if child.base().timeline_idle() {
+            if child.base().timeline_idle() || !child.base().frame_work_pending() {
                 continue;
             }
             child.run_frame_scripts(context);
+            keep_pending |= !matches!(
+                child,
+                DisplayObject::MovieClip(_)
+                    | DisplayObject::Graphic(_)
+                    | DisplayObject::MorphShape(_)
+                    | DisplayObject::Text(_)
+                    | DisplayObject::EditText(_)
+                    | DisplayObject::Bitmap(_)
+                    | DisplayObject::Video(_)
+            );
+        }
+        if keep_pending {
+            self.base().mark_frame_work_pending();
         }
 
         if self.is_timeline_idle() {
@@ -2925,6 +2943,7 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
         let write = Gc::write(context.gc(), self.0);
         unlock!(write, MovieClipData, object2).set(Some(to));
         self.0.timeline_changed();
+        self.base().mark_frame_work_pending();
         if self.parent().is_none() {
             context.orphan_manager.add_orphan_obj(self.into());
         }
@@ -3505,16 +3524,18 @@ impl<'gc> MovieClipData<'gc> {
         self.current_frame.get()
     }
 
-    fn increment_current_frame(&self) {
-        let frame = self.current_frame.get();
-        self.current_frame.set(frame + 1);
+    fn set_current_frame(&self, frame: FrameNumber) {
+        self.current_frame.set(frame);
         self.timeline_changed();
+        self.base.base.mark_frame_work_pending();
+    }
+
+    fn increment_current_frame(&self) {
+        self.set_current_frame(self.current_frame.get() + 1);
     }
 
     fn decrement_current_frame(&self) {
-        let frame = self.current_frame.get();
-        self.current_frame.set(frame - 1);
-        self.timeline_changed();
+        self.set_current_frame(self.current_frame.get() - 1);
     }
 
     fn header_frames(&self) -> FrameNumber {
@@ -3547,6 +3568,7 @@ impl<'gc> MovieClipData<'gc> {
 
     fn set_loop_queued(&self) {
         self.set_flag(MovieClipFlags::LOOP_QUEUED, true);
+        self.base.base.mark_frame_work_pending();
     }
 
     fn unset_loop_queued(&self) {
@@ -3615,6 +3637,7 @@ impl<'gc> MovieClipData<'gc> {
     fn set_initialized(&self, value: bool) -> bool {
         let ret = self.contains_flag(MovieClipFlags::INITIALIZED);
         self.set_flag(MovieClipFlags::INITIALIZED, value);
+        self.base.base.mark_frame_work_pending();
         !ret
     }
 
