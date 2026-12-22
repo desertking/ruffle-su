@@ -22,6 +22,8 @@ pub mod transform;
 pub mod utils;
 
 pub mod commands;
+#[cfg(feature = "tessellator")]
+pub mod cpu_raster;
 pub mod quality;
 #[cfg(feature = "tessellator")]
 pub mod tessellator;
