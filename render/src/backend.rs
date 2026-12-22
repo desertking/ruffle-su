@@ -54,6 +54,17 @@ pub trait RenderBackend: Any {
         bounds: PixelRegion,
     ) -> Option<Box<dyn SyncHandle>>;
 
+    fn render_offscreen_cpu(
+        &mut self,
+        _commands: &CommandList,
+        _quality: StageQuality,
+        _width: u32,
+        _height: u32,
+        _rgba: &mut [u8],
+    ) -> Option<PixelRegion> {
+        None
+    }
+
     /// Applies the given filter with a `BitmapHandle` source onto a destination `BitmapHandle`.
     /// The `destination_rect` must be calculated by the caller and is assumed to be correct.
     /// Both `source_rect` and `destination_rect` must be valid (`BoundingBox::valid`).
