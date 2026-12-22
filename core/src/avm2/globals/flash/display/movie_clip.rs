@@ -5,10 +5,11 @@ use crate::avm2::activation::Activation;
 use crate::avm2::array::ArrayStorage;
 use crate::avm2::error::{make_error_2001, make_error_2109};
 use crate::avm2::function::FunctionArgs;
-use crate::avm2::object::ArrayObject;
+use crate::avm2::globals::slots::flash_display_scene as scene_slots;
+use crate::avm2::object::{ArrayObject, TObject as _};
 use crate::avm2::parameters::ParametersExt;
 use crate::avm2::value::Value;
-use crate::display_object::{GotoInfo, MovieClip, Scene, StopOrPlay};
+use crate::display_object::{GotoInfo, MovieClip, Scene, StopOrPlay, TDisplayObject};
 use crate::string::{AvmString, WString};
 
 /// Implements `addFrameScript`, an undocumented method of `MovieClip` used to
@@ -121,39 +122,57 @@ pub fn get_current_label<'gc>(
     Ok(Value::Undefined)
 }
 
-/// Given a scene, produce its name, length, and a list of frame labels.
-///
-/// The intended purpose of this output is to be sent directly into the
-/// constructor of `flash.display.Scene`.
-fn labels_for_scene<'gc>(
+/// Create the `FrameLabel` objects for the labels of a frame range.
+pub fn labels_in_range<'gc>(
     activation: &mut Activation<'_, 'gc>,
     mc: MovieClip<'gc>,
-    scene: &Scene,
-) -> Result<(String, u16, ArrayObject<'gc>), Error<'gc>> {
-    let Scene {
-        name: scene_name,
-        start: scene_start,
-        length: scene_length,
-    } = scene;
+    start: u16,
+    length: u16,
+) -> Result<ArrayObject<'gc>, Error<'gc>> {
     let frame_label_class = activation.context.avm2.classes().framelabel;
 
     let frame_labels = mc
-        .labels_in_range(*scene_start, scene_start + scene_length)
+        .labels_in_range(start, start + length)
         .into_iter()
         .map(|(name, frame)| {
             let name: Value<'gc> = AvmString::new(activation.gc(), name).into();
-            let local_frame = frame - scene_start + 1;
+            let local_frame = frame - start + 1;
             let args = [name, local_frame.into()];
 
             frame_label_class.construct(activation, &args)
         })
         .collect::<Result<ArrayStorage<'gc>, Error<'gc>>>()?;
 
-    Ok((
-        scene_name.to_string(),
-        *scene_length,
-        ArrayObject::from_storage(activation.context, frame_labels),
-    ))
+    Ok(ArrayObject::from_storage(activation.context, frame_labels))
+}
+
+/// Create a `Scene` object. Its labels are only created when they are read.
+fn scene_object<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    mc: MovieClip<'gc>,
+    scene: &Scene,
+) -> Result<Value<'gc>, Error<'gc>> {
+    let scene_class = activation.context.avm2.classes().scene;
+    let args = [
+        AvmString::new(activation.gc(), scene.name.clone()).into(),
+        Value::Null,
+        scene.length.into(),
+    ];
+    let scene_object = scene_class.construct(activation, &args)?;
+
+    if let Some(object) = scene_object.as_object()
+        && let Some(clip) = TDisplayObject::object2(mc)
+    {
+        object.set_slot(scene_slots::_LABELS_CLIP, clip.into(), activation)?;
+        object.set_slot(scene_slots::_LABELS_START, scene.start.into(), activation)?;
+    } else {
+        let labels = labels_in_range(activation, mc, scene.start, scene.length)?;
+        if let Some(object) = scene_object.as_object() {
+            object.set_slot(scene_slots::_LABELS, labels.into(), activation)?;
+        }
+    }
+
+    Ok(scene_object)
 }
 
 /// Implements `currentLabels`.
@@ -173,7 +192,7 @@ pub fn get_current_labels<'gc>(
             start: 1,
             length: mc.header_frames(),
         });
-        return Ok(labels_for_scene(activation, mc, &scene)?.2.into());
+        return Ok(labels_in_range(activation, mc, scene.start, scene.length)?.into());
     }
 
     Ok(Value::Undefined)
@@ -196,17 +215,7 @@ pub fn get_current_scene<'gc>(
             start: 1,
             length: mc.header_frames(),
         });
-        let (scene_name, scene_length, scene_labels) = labels_for_scene(activation, mc, &scene)?;
-        let scene_class = activation.context.avm2.classes().scene;
-        let args = [
-            AvmString::new_utf8(activation.gc(), scene_name).into(),
-            scene_labels.into(),
-            scene_length.into(),
-        ];
-
-        let scene = scene_class.construct(activation, &args)?;
-
-        return Ok(scene);
+        return scene_object(activation, mc, &scene);
     }
 
     Ok(Value::Undefined)
@@ -271,18 +280,7 @@ pub fn get_scenes<'gc>(
 
         let scene_objects = mc_scenes
             .into_iter()
-            .map(|scene| {
-                let (scene_name, scene_length, scene_labels) =
-                    labels_for_scene(activation, mc, &scene)?;
-                let scene_class = activation.context.avm2.classes().scene;
-                let args = [
-                    AvmString::new_utf8(activation.gc(), scene_name).into(),
-                    scene_labels.into(),
-                    scene_length.into(),
-                ];
-
-                scene_class.construct(activation, &args)
-            })
+            .map(|scene| scene_object(activation, mc, &scene))
             .collect::<Result<ArrayStorage<'gc>, Error<'gc>>>()?;
 
         return Ok(ArrayObject::from_storage(activation.context, scene_objects).into());
