@@ -35,7 +35,12 @@ struct RuffleTestOpts {
     compile_mode: CompileMode,
 }
 
+#[cfg(feature = "jit")]
+mod jit_backend;
+
 fn main() {
+    #[cfg(feature = "jit")]
+    jit_backend::install_from_env();
     let default_log_filter = default_log_filter();
 
     let _ = env_logger::Builder::from_env(
