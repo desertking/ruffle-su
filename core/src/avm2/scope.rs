@@ -101,7 +101,8 @@ impl<'gc> ScopeChain<'gc> {
             Some(scopes) => {
                 // The new ScopeChain is created by cloning the scopes of this ScopeChain,
                 // and pushing the new scopes on top of that.
-                let mut cloned = (*scopes).clone();
+                let mut cloned = Vec::with_capacity(scopes.len() + new_scopes.len());
+                cloned.extend_from_slice(&scopes);
                 cloned.extend_from_slice(new_scopes);
                 Self {
                     scopes: Some(Gc::new(mc, cloned)),
