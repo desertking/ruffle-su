@@ -272,9 +272,9 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
     ) -> bool {
         // Transform point to local coordinates and test.
         if (!options.contains(HitTestOptions::SKIP_INVISIBLE) || self.visible())
-            && self.world_bounds(BoundsMode::Engine).contains(point)
+            && self.hit_test_world_bounds().contains(point)
         {
-            let Some(local_matrix) = self.global_to_local_matrix() else {
+            let Some(local_matrix) = self.hit_test_global_to_local_matrix() else {
                 return false;
             };
             let point = local_matrix * point;
