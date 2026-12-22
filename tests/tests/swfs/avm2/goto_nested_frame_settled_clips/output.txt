@@ -1,0 +1,28 @@
+Target constructed: target
+Inner constructed: inner
+Settled constructed: settled
+Inner constructed: inner
+Settled constructed: other
+Inner constructed: inner
+Settled constructed: orphan
+exitFrame 1
+enterFrame 1
+exitFrame 2
+before goto
+Kid constructed: kid
+frame script: settled inner (parent settled)
+frame script: orphan inner (parent orphan)
+exitFrame 3
+after goto, kid: [object Kid]
+enterFrame 3
+exitFrame 4
+before second goto
+Kid constructed: kid
+exitFrame 5
+after second goto
+settled children: 3
+exitFrame 6
+enterFrame 6
+exitFrame 7
+enterFrame 7
+exitFrame 8
