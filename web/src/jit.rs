@@ -1,6 +1,32 @@
 use js_sys::{Array, Function, Object, Reflect, Uint8Array, WebAssembly};
 use std::cell::RefCell;
+use wasm_bindgen::prelude::wasm_bindgen;
 use wasm_bindgen::{JsCast, JsValue};
+
+#[wasm_bindgen]
+pub fn ruffle_jit_get_number(handle: f64, slot: u32) -> f64 {
+    ruffle_core::helper_get_number(handle, slot)
+}
+
+#[wasm_bindgen]
+pub fn ruffle_jit_get_object(handle: f64, slot: u32) -> f64 {
+    ruffle_core::helper_get_object(handle, slot)
+}
+
+#[wasm_bindgen]
+pub fn ruffle_jit_set_slot(handle: f64, slot: u32, value: f64, kind: u32) {
+    ruffle_core::helper_set_slot(handle, slot, value, kind)
+}
+
+#[wasm_bindgen]
+pub fn ruffle_jit_deopt_begin(ip: u32) {
+    ruffle_core::helper_deopt_begin(ip)
+}
+
+#[wasm_bindgen]
+pub fn ruffle_jit_deopt_value(kind: u32, value: f64) {
+    ruffle_core::helper_deopt_value(kind, value)
+}
 
 fn helper_imports() -> Option<Object> {
     let exports = wasm_bindgen::exports();
