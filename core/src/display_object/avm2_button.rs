@@ -441,12 +441,18 @@ impl<'gc> TDisplayObject<'gc> for Avm2Button<'gc> {
 
     fn enter_frame(self, context: &mut UpdateContext<'gc>) {
         for state in self.all_state_children(false) {
+            if state.base().timeline_idle() {
+                continue;
+            }
             state.enter_frame(context);
         }
     }
 
     fn construct_frame(self, context: &mut UpdateContext<'gc>) {
         for state in self.all_state_children(false) {
+            if state.base().timeline_idle() {
+                continue;
+            }
             state.construct_frame(context);
         }
 
@@ -564,6 +570,9 @@ impl<'gc> TDisplayObject<'gc> for Avm2Button<'gc> {
 
     fn run_frame_scripts(self, context: &mut UpdateContext<'gc>) {
         for state in self.all_state_children(self.0.weird_framescript_order.take()) {
+            if state.base().timeline_idle() {
+                continue;
+            }
             state.run_frame_scripts(context);
         }
     }
