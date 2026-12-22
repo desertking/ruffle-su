@@ -25,6 +25,7 @@ use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::num::NonZero;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use swf::{CharacterId, Color, ColorTransform, Fixed8, Fixed16, Point, Rectangle, Twips};
 
 mod avm1_button;
@@ -37,6 +38,7 @@ mod interactive;
 mod loader_display;
 mod morph_shape;
 mod movie_clip;
+pub(crate) use movie_clip::with_hit_test_memo;
 mod stage;
 mod text;
 mod text_line;
@@ -253,6 +255,32 @@ pub enum RenderMask<'gc> {
     Alpha(DisplayObject<'gc>),
 }
 
+static TRANSFORM_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn bump_transform_epoch() {
+    TRANSFORM_EPOCH.fetch_add(1, AtomicOrdering::Relaxed);
+}
+
+#[derive(Default, Collect)]
+#[collect(require_static)]
+struct BoundsCache(Cell<Option<(Matrix, BoundsMode, Rectangle<Twips>)>>);
+
+impl Clone for BoundsCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+#[derive(Default, Collect)]
+#[collect(require_static)]
+struct GlobalMatrixCache(Cell<Option<(u64, Matrix)>>);
+
+impl Clone for GlobalMatrixCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 #[derive(Clone, Collect)]
 #[collect(no_drop)]
 // Ensure this always has the same alignment as its subclasses (needed for `Gc` casts).
@@ -269,6 +297,8 @@ pub struct DisplayObjectBase<'gc> {
     // The transform of this display object.
     // (Split into several fields for easier access)
     matrix: Cell<Matrix>,
+    global_matrix: GlobalMatrixCache,
+    bounds_cache: BoundsCache,
     color_transform: Cell<ColorTransform>,
     perspective_projection: Cell<Option<PerspectiveProjection>>,
     tz: Cell<f64>,
@@ -346,6 +376,8 @@ impl Default for DisplayObjectBase<'_> {
             name: Lock::new(None),
             clip_depth: Default::default(),
             matrix: Default::default(),
+            global_matrix: Default::default(),
+            bounds_cache: Default::default(),
             color_transform: Default::default(),
             perspective_projection: Default::default(),
             tz: Cell::new(0.0),
@@ -380,6 +412,8 @@ impl<'gc> DisplayObjectBase<'gc> {
 
     /// Reset all properties that would be adjusted by a movie load.
     fn reset_for_movie_load(&self) {
+        self.clear_timeline_idle();
+        self.invalidate_bounds();
         let flags_to_keep = self.flags.get() & DisplayObjectFlags::LOCK_ROOT;
         self.flags.set(flags_to_keep | DisplayObjectFlags::VISIBLE);
     }
@@ -419,6 +453,8 @@ impl<'gc> DisplayObjectBase<'gc> {
 
     pub fn set_matrix(&self, matrix: Matrix) {
         self.matrix.set(matrix);
+        bump_transform_epoch();
+        self.invalidate_parent_bounds();
         self.set_scale_rotation_cached(false);
     }
 
@@ -451,6 +487,8 @@ impl<'gc> DisplayObjectBase<'gc> {
         let changed = matrix.tx != x;
         matrix.tx = x;
         self.matrix.set(matrix);
+        bump_transform_epoch();
+        self.invalidate_parent_bounds();
         self.set_transformed_by_script(true);
         changed
     }
@@ -464,6 +502,8 @@ impl<'gc> DisplayObjectBase<'gc> {
         let changed = matrix.ty != y;
         matrix.ty = y;
         self.matrix.set(matrix);
+        bump_transform_epoch();
+        self.invalidate_parent_bounds();
         self.set_transformed_by_script(true);
         changed
     }
@@ -552,6 +592,8 @@ impl<'gc> DisplayObjectBase<'gc> {
         matrix.c = (scale_y * -sin_y) as f32;
         matrix.d = (scale_y * cos_y) as f32;
         self.matrix.set(matrix);
+        bump_transform_epoch();
+        self.invalidate_parent_bounds();
 
         changed
     }
@@ -630,6 +672,8 @@ impl<'gc> DisplayObjectBase<'gc> {
         matrix.c = fixed16_mul_round(sin_y, scale_y).wrapping_neg().to_f32();
         matrix.d = fixed16_mul_round(cos_y, scale_y).to_f32();
         self.matrix.set(matrix);
+        bump_transform_epoch();
+        self.invalidate_parent_bounds();
     }
 
     fn name(&self) -> Option<AvmString<'gc>> {
@@ -684,7 +728,10 @@ impl<'gc> DisplayObjectBase<'gc> {
     /// You should almost always use `DisplayObject.set_parent` instead, which
     /// properly handles 'orphan' movie clips
     fn set_parent_ignoring_orphan_list(this: &Write<Self>, parent: Option<DisplayObject<'gc>>) {
-        unlock!(this, Self, parent).set(parent)
+        this.invalidate_parent_bounds();
+        unlock!(this, Self, parent).set(parent);
+        bump_transform_epoch();
+        this.invalidate_parent_bounds();
     }
 
     fn avm1_removed(&self) -> bool {
@@ -701,6 +748,55 @@ impl<'gc> DisplayObjectBase<'gc> {
 
     pub fn set_skip_next_enter_frame(&self, skip: bool) {
         self.set_flag(DisplayObjectFlags::SKIP_NEXT_ENTER_FRAME, skip);
+        if skip {
+            self.clear_timeline_idle();
+        }
+    }
+
+    pub fn invalidate_bounds(&self) {
+        if self.bounds_cache.0.take().is_none() {
+            return;
+        }
+        self.invalidate_parent_bounds();
+    }
+
+    pub fn invalidate_parent_bounds(&self) {
+        let mut node = self.parent();
+        while let Some(object) = node {
+            let base = object.base();
+            if base.bounds_cache.0.take().is_none() {
+                break;
+            }
+            node = base.parent();
+        }
+    }
+
+    pub fn timeline_idle(&self) -> bool {
+        self.contains_flag(DisplayObjectFlags::TIMELINE_IDLE)
+    }
+
+    pub fn set_timeline_idle(&self, idle: bool) {
+        if idle {
+            self.set_flag(DisplayObjectFlags::TIMELINE_IDLE, true);
+        } else {
+            self.clear_timeline_idle();
+        }
+    }
+
+    pub fn clear_timeline_idle(&self) {
+        if !self.timeline_idle() {
+            return;
+        }
+        self.set_flag(DisplayObjectFlags::TIMELINE_IDLE, false);
+        let mut node = self.parent();
+        while let Some(object) = node {
+            let base = object.base();
+            if !base.timeline_idle() {
+                break;
+            }
+            base.set_flag(DisplayObjectFlags::TIMELINE_IDLE, false);
+            node = base.parent();
+        }
     }
 
     fn set_avm1_removed(&self, value: bool) {
@@ -936,7 +1032,7 @@ impl<'gc> DisplayObjectBase<'gc> {
 
 /// Indicates which kind of bounds should be returned by `self_bounds`.
 /// In most cases `BoundsMode::Engine` should be used.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BoundsMode {
     /// The bounds visible on the stage (e.g. takes MorphShape ratio into
     /// account). Used for hit testing and rendering.
@@ -1437,13 +1533,41 @@ pub trait TDisplayObject<'gc>:
                 };
         }
 
-        let mut bounds = *matrix * self.self_bounds(mode);
+        let Some(ctr) = self.as_container() else {
+            return *matrix * self.self_bounds(mode);
+        };
 
-        if let Some(ctr) = self.as_container() {
-            for child in ctr.iter_render_list() {
-                let matrix = *matrix * child.base().matrix();
-                bounds = bounds.union(&child.bounds_with_transform(&matrix, mode));
-            }
+        if let Some((cached_matrix, cached_mode, cached_bounds)) = self.base().bounds_cache.0.get()
+            && cached_matrix == *matrix
+            && cached_mode == mode
+        {
+            return cached_bounds;
+        }
+
+        let mut bounds = *matrix * self.self_bounds(mode);
+        let mut cacheable = matches!(self.into(), DisplayObject::MovieClip(_));
+        for child in ctr.iter_render_list() {
+            let matrix = *matrix * child.base().matrix();
+            bounds = bounds.union(&child.bounds_with_transform(&matrix, mode));
+            cacheable &= match child {
+                DisplayObject::MovieClip(_) => child
+                    .base()
+                    .bounds_cache
+                    .0
+                    .get()
+                    .is_some_and(|(m, md, _)| m == matrix && md == mode),
+                DisplayObject::Graphic(_) | DisplayObject::Text(_) | DisplayObject::Bitmap(_) => {
+                    true
+                }
+                _ => false,
+            };
+        }
+
+        if cacheable {
+            self.base()
+                .bounds_cache
+                .0
+                .set(Some((*matrix, mode, bounds)));
         }
 
         bounds
@@ -1539,6 +1663,45 @@ pub trait TDisplayObject<'gc>:
             node = display_object.parent();
         }
         matrix
+    }
+
+    #[no_dynamic]
+    fn hit_test_matrix_without_own_scroll_rect(self) -> Matrix {
+        let epoch = TRANSFORM_EPOCH.load(AtomicOrdering::Relaxed);
+        if let Some((cached_epoch, matrix)) = self.base().global_matrix.0.get()
+            && cached_epoch == epoch
+        {
+            return matrix;
+        }
+        let matrix = match self.parent() {
+            Some(parent) if parent.as_stage().is_none() => {
+                let mut parent_matrix = parent.hit_test_matrix_without_own_scroll_rect();
+                if let Some(rect) = parent.scroll_rect() {
+                    parent_matrix *= Matrix::translate(-rect.x_min, -rect.y_min);
+                }
+                parent_matrix * self.base().matrix()
+            }
+            _ => self.base().matrix(),
+        };
+        self.base().global_matrix.0.set(Some((epoch, matrix)));
+        matrix
+    }
+
+    #[no_dynamic]
+    fn hit_test_world_bounds(self) -> Rectangle<Twips> {
+        self.bounds_with_transform(
+            &self.hit_test_matrix_without_own_scroll_rect(),
+            BoundsMode::Engine,
+        )
+    }
+
+    #[no_dynamic]
+    fn hit_test_global_to_local_matrix(self) -> Option<Matrix> {
+        let mut matrix = Matrix::IDENTITY;
+        if let Some(rect) = self.scroll_rect() {
+            matrix = Matrix::translate(-rect.x_min, -rect.y_min) * matrix;
+        }
+        (self.hit_test_matrix_without_own_scroll_rect() * matrix).inverse()
     }
 
     /// Returns the matrix for transforming from this object's local space to global stage space.
@@ -2509,8 +2672,11 @@ pub trait TDisplayObject<'gc>:
     fn pre_render(self, _context: &mut RenderContext<'_, 'gc>) {
         let this = self.base();
         this.clear_invalidate_flag();
-        this.scroll_rect
-            .set(this.has_scroll_rect().then(|| this.next_scroll_rect.get()));
+        let scroll_rect = this.has_scroll_rect().then(|| this.next_scroll_rect.get());
+        if this.scroll_rect.replace(scroll_rect) != scroll_rect {
+            bump_transform_epoch();
+            this.invalidate_bounds();
+        }
     }
 
     fn render_self(self, _context: &mut RenderContext<'_, 'gc>) {}
@@ -3065,6 +3231,10 @@ bitflags! {
         /// events before removing it. Removing it again with these methods in
         /// the meantime throws an error.
         const BEING_REMOVED_BY_AVM2   = 1 << 17;
+
+        /// Whether the frame phases currently have nothing to do for this
+        /// object and its whole subtree.
+        const TIMELINE_IDLE           = 1 << 18;
     }
 }
 
