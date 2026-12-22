@@ -701,6 +701,37 @@ impl<'gc> DisplayObjectBase<'gc> {
 
     pub fn set_skip_next_enter_frame(&self, skip: bool) {
         self.set_flag(DisplayObjectFlags::SKIP_NEXT_ENTER_FRAME, skip);
+        if skip {
+            self.clear_timeline_idle();
+        }
+    }
+
+    pub fn timeline_idle(&self) -> bool {
+        self.contains_flag(DisplayObjectFlags::TIMELINE_IDLE)
+    }
+
+    pub fn set_timeline_idle(&self, idle: bool) {
+        if idle {
+            self.set_flag(DisplayObjectFlags::TIMELINE_IDLE, true);
+        } else {
+            self.clear_timeline_idle();
+        }
+    }
+
+    pub fn clear_timeline_idle(&self) {
+        if !self.timeline_idle() {
+            return;
+        }
+        self.set_flag(DisplayObjectFlags::TIMELINE_IDLE, false);
+        let mut node = self.parent();
+        while let Some(object) = node {
+            let base = object.base();
+            if !base.timeline_idle() {
+                break;
+            }
+            base.set_flag(DisplayObjectFlags::TIMELINE_IDLE, false);
+            node = base.parent();
+        }
     }
 
     fn set_avm1_removed(&self, value: bool) {
@@ -3065,6 +3096,10 @@ bitflags! {
         /// events before removing it. Removing it again with these methods in
         /// the meantime throws an error.
         const BEING_REMOVED_BY_AVM2   = 1 << 17;
+
+        /// Whether the frame phases currently have nothing to do for this
+        /// object and its whole subtree.
+        const TIMELINE_IDLE           = 1 << 18;
     }
 }
 
