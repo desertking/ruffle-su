@@ -5,6 +5,7 @@ mod audio;
 mod builder;
 mod external_interface;
 mod input;
+mod jit;
 mod log_adapter;
 mod navigator;
 mod storage;
@@ -1394,6 +1395,8 @@ fn global_init() {
     }));
 
     register_uncaught_wasm_error_handler();
+
+    jit::install_if_enabled();
 
     tracing::info!("Ruffle WASM module has been initialized");
 }
