@@ -116,10 +116,15 @@ impl WgpuRenderBackend<SwapChainTarget> {
             wgpu::PowerPreference::HighPerformance,
         )
         .await?;
+        let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let descriptors = Descriptors::new(instance, adapter, device, queue);
         let target =
             SwapChainTarget::new(surface, &descriptors.adapter, (1, 1), &descriptors.device);
-        Self::new(Arc::new(descriptors), target)
+        let backend = Self::new(Arc::new(descriptors), target);
+        if let Some(error) = validation.pop().await {
+            return Err(format!("Initializing the renderer failed: {error}").into());
+        }
+        backend
     }
 
     /// # Safety
