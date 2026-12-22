@@ -1,3 +1,6 @@
+use super::{NumKind, is_object_class, num_kind};
+use crate::avm2::activation::Activation;
+use crate::avm2::class::Class;
 use crate::avm2::op::Op;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -5,42 +8,184 @@ pub(super) enum RetKind {
     Void,
     Num,
     Bool,
+    Obj,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Ty {
+pub(super) enum Ty<'gc> {
     Num,
     Bool,
+    Obj(Class<'gc>),
+    Null,
     Undef,
     Mixed,
 }
 
-impl Ty {
+impl Ty<'_> {
     pub(super) fn numeric(self) -> bool {
         matches!(self, Ty::Num | Ty::Bool)
     }
+    pub(super) fn objectish(self) -> bool {
+        matches!(self, Ty::Obj(_) | Ty::Null)
+    }
+    pub(super) fn kind(self) -> Option<u32> {
+        match self {
+            Ty::Num => Some(0),
+            Ty::Bool => Some(1),
+            Ty::Obj(_) | Ty::Null => Some(2),
+            Ty::Undef => Some(3),
+            Ty::Mixed => None,
+        }
+    }
 }
 
-pub(super) fn join(a: Ty, b: Ty) -> Ty {
-    if a == b { a } else { Ty::Mixed }
+pub(super) fn join<'gc>(a: Ty<'gc>, b: Ty<'gc>) -> Ty<'gc> {
+    match (a, b) {
+        _ if a == b => a,
+        (Ty::Obj(c), Ty::Null) | (Ty::Null, Ty::Obj(c)) => Ty::Obj(c),
+        _ => Ty::Mixed,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SlotKind<'gc> {
+    Number,
+    Int,
+    Uint,
+    Bool,
+    Obj(Class<'gc>),
 }
 
 #[derive(Clone, PartialEq, Debug)]
-pub(super) struct St {
-    pub(super) locals: Vec<Ty>,
-    pub(super) stack: Vec<Ty>,
+pub(super) struct St<'gc> {
+    pub(super) locals: Vec<Ty<'gc>>,
+    pub(super) stack: Vec<Ty<'gc>>,
 }
 
-pub(super) struct Analysis {
-    pub(super) entry: Vec<Option<St>>,
+pub(super) struct Analysis<'gc> {
+    pub(super) entry: Vec<Option<St<'gc>>>,
+    pub(super) slots: Vec<Option<SlotKind<'gc>>>,
     pub(super) block_starts: Vec<usize>,
     pub(super) ret: Option<RetKind>,
 }
 
-pub(super) fn analyze<'gc>(ops: &[Op<'gc>], init: Vec<Ty>) -> Result<Analysis, String> {
+pub(super) fn slot_kind<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    receiver: Ty<'gc>,
+    slot: usize,
+) -> Option<SlotKind<'gc>> {
+    let Ty::Obj(class) = receiver else {
+        return None;
+    };
+    let vtable = class.vtable();
+    let mut pc = vtable.slot_class(slot)?;
+    let slot_class = pc.get_class(activation).ok()??;
+    match num_kind(activation, Some(slot_class)) {
+        Some(NumKind::Number) => return Some(SlotKind::Number),
+        Some(NumKind::Int) => return Some(SlotKind::Int),
+        Some(NumKind::Uint) => return Some(SlotKind::Uint),
+        None => {}
+    }
+    if slot_class == activation.avm2().class_defs().boolean {
+        return Some(SlotKind::Bool);
+    }
+    if is_object_class(activation, slot_class) {
+        Some(SlotKind::Obj(slot_class))
+    } else {
+        None
+    }
+}
+
+pub(super) fn identity_comparable<'gc>(activation: &mut Activation<'_, 'gc>, t: Ty<'gc>) -> bool {
+    let Ty::Obj(c) = t else {
+        return t == Ty::Null;
+    };
+    let qname = activation.avm2().classes().qname.inner_class_definition();
+    let defs = activation.avm2().class_defs();
+    !(c.has_class_in_chain(defs.xml)
+        || c.has_class_in_chain(defs.xml_list)
+        || c.has_class_in_chain(qname)
+        || c.has_class_in_chain(defs.namespace))
+}
+
+pub(super) fn read_ty(kind: SlotKind<'_>) -> Ty<'_> {
+    match kind {
+        SlotKind::Number | SlotKind::Int | SlotKind::Uint => Ty::Num,
+        SlotKind::Bool => Ty::Bool,
+        SlotKind::Obj(c) => Ty::Obj(c),
+    }
+}
+
+pub(super) fn can_write<'gc>(kind: SlotKind<'gc>, value: Ty<'gc>) -> bool {
+    match kind {
+        SlotKind::Number | SlotKind::Int | SlotKind::Bool | SlotKind::Uint => value.numeric(),
+        SlotKind::Obj(c) => match value {
+            Ty::Null => true,
+            Ty::Obj(v) => v.has_class_in_chain(c),
+            _ => false,
+        },
+    }
+}
+
+pub(super) fn liveness(ops: &[Op<'_>], num_locals: usize) -> Vec<Vec<bool>> {
+    let n = ops.len();
+    let mut live = vec![vec![false; num_locals]; n + 1];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for ip in (0..n).rev() {
+            let mut out = vec![false; num_locals];
+            let add = |t: usize, out: &mut Vec<bool>| {
+                if t <= n {
+                    for (o, l) in out.iter_mut().zip(live[t].iter()) {
+                        *o |= *l;
+                    }
+                }
+            };
+            match &ops[ip] {
+                Op::IfTrue { offset } | Op::IfFalse { offset } => {
+                    add(*offset, &mut out);
+                    add(ip + 1, &mut out);
+                }
+                Op::Jump { offset } | Op::PopJump { offset } => add(*offset, &mut out),
+                Op::ReturnValue { .. } | Op::ReturnVoid { .. } => {}
+                _ => add(ip + 1, &mut out),
+            }
+            match &ops[ip] {
+                Op::SetLocal { index } | Op::StoreLocal { index } | Op::Kill { index } => {
+                    if let Some(l) = out.get_mut(*index as usize) {
+                        *l = false;
+                    }
+                }
+                Op::GetLocal { index }
+                | Op::IncLocal { index }
+                | Op::IncLocalI { index }
+                | Op::DecLocal { index }
+                | Op::DecLocalI { index } => {
+                    if let Some(l) = out.get_mut(*index as usize) {
+                        *l = true;
+                    }
+                }
+                _ => {}
+            }
+            if out != live[ip] {
+                live[ip] = out;
+                changed = true;
+            }
+        }
+    }
+    live
+}
+
+pub(super) fn analyze<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    ops: &[Op<'gc>],
+    init: Vec<Ty<'gc>>,
+) -> Result<Analysis<'gc>, String> {
     let n = ops.len();
     let num_locals = init.len();
-    let mut entry: Vec<Option<St>> = vec![None; n];
+    let mut entry: Vec<Option<St<'gc>>> = vec![None; n];
+    let mut slots: Vec<Option<SlotKind<'gc>>> = vec![None; n];
     let mut leaders = vec![false; n + 1];
     let mut ret: Option<RetKind> = None;
     leaders[0] = true;
@@ -81,6 +226,7 @@ pub(super) fn analyze<'gc>(ops: &[Op<'gc>], init: Vec<Ty>) -> Result<Analysis, S
                 st.stack.push(Ty::Num)
             }
             Op::PushTrue | Op::PushFalse => st.stack.push(Ty::Bool),
+            Op::PushNull => st.stack.push(Ty::Null),
             Op::GetLocal { index } => {
                 need!(local_ok(*index), "local");
                 st.stack.push(st.locals[*index as usize]);
@@ -107,6 +253,28 @@ pub(super) fn analyze<'gc>(ops: &[Op<'gc>], init: Vec<Ty>) -> Result<Analysis, S
                 need!(t.numeric() || t == Ty::Undef, "inc type");
                 st.locals[*index as usize] = Ty::Num;
             }
+            Op::GetSlot { index } => {
+                let r = pop!();
+                let k =
+                    slot_kind(activation, r, *index).ok_or_else(|| fail(ip, op, "slot type"))?;
+                slots[ip] = Some(k);
+                st.stack.push(read_ty(k));
+            }
+            Op::SetSlot { index }
+            | Op::SetSlotNoCoerce { index }
+            | Op::SetSlotCoerceI { index } => {
+                let v = pop!();
+                let r = pop!();
+                let mut k =
+                    slot_kind(activation, r, *index).ok_or_else(|| fail(ip, op, "slot type"))?;
+                if matches!(op, Op::SetSlotCoerceI { .. }) {
+                    k = SlotKind::Int;
+                }
+                if !can_write(k, v) {
+                    return Err(fail(ip, op, &format!("slot write type {v:?}")));
+                }
+                slots[ip] = Some(k);
+            }
             Op::Pop => {
                 pop!();
             }
@@ -120,10 +288,24 @@ pub(super) fn analyze<'gc>(ops: &[Op<'gc>], init: Vec<Ty>) -> Result<Analysis, S
                 st.stack.swap(len - 1, len - 2);
             }
             Op::Nop | Op::Debug { .. } | Op::DebugLine { .. } | Op::DebugFile { .. } => {}
+            Op::Coerce { class } => {
+                let t = pop!();
+                let ok = match t {
+                    Ty::Null => is_object_class(activation, *class),
+                    Ty::Obj(c) => c.has_class_in_chain(*class),
+                    _ => false,
+                };
+                need!(ok, "coerce");
+                st.stack.push(t);
+            }
             Op::Equals | Op::StrictEquals => {
                 let b = pop!();
                 let a = pop!();
-                need!(a == Ty::Num && b == Ty::Num, "equals type");
+                let objects_ok = a.objectish()
+                    && b.objectish()
+                    && identity_comparable(activation, a)
+                    && identity_comparable(activation, b);
+                need!((a == Ty::Num && b == Ty::Num) || objects_ok, "equals type");
                 st.stack.push(Ty::Bool);
             }
             Op::LessThan | Op::LessEquals | Op::GreaterThan | Op::GreaterEquals => {
@@ -134,12 +316,12 @@ pub(super) fn analyze<'gc>(ops: &[Op<'gc>], init: Vec<Ty>) -> Result<Analysis, S
             }
             Op::Not => {
                 let t = pop!();
-                need!(t.numeric(), "not type");
+                need!(t.numeric() || t.objectish(), "not type");
                 st.stack.push(Ty::Bool);
             }
             Op::IfTrue { offset } | Op::IfFalse { offset } => {
                 let t = pop!();
-                need!(t.numeric(), "branch type");
+                need!(t.numeric() || t.objectish(), "branch type");
                 succ.push(*offset);
             }
             Op::Jump { offset } => {
@@ -156,6 +338,7 @@ pub(super) fn analyze<'gc>(ops: &[Op<'gc>], init: Vec<Ty>) -> Result<Analysis, S
                 let k = match t {
                     Ty::Num => RetKind::Num,
                     Ty::Bool => RetKind::Bool,
+                    Ty::Obj(_) | Ty::Null => RetKind::Obj,
                     _ => return Err(fail(ip, op, "return type")),
                 };
                 need!(ret.is_none() || ret == Some(k), "return kinds");
@@ -253,9 +436,21 @@ pub(super) fn analyze<'gc>(ops: &[Op<'gc>], init: Vec<Ty>) -> Result<Analysis, S
         }
     }
 
+    let live = liveness(ops, num_locals);
+    for (ip, state) in entry.iter_mut().enumerate() {
+        if let Some(state) = state {
+            for (i, t) in state.locals.iter_mut().enumerate() {
+                if *t == Ty::Mixed && !live[ip][i] {
+                    *t = Ty::Undef;
+                }
+            }
+        }
+    }
+
     let block_starts: Vec<usize> = (0..n).filter(|&i| leaders[i]).collect();
     Ok(Analysis {
         entry,
+        slots,
         block_starts,
         ret,
     })

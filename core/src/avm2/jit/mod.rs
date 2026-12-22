@@ -1,8 +1,13 @@
 mod analysis;
 mod codegen;
+mod runtime;
 mod wasm;
 
 pub use wasm::{ENTRY_EXPORT, HELPERS, IMPORT_MODULE};
+
+pub use runtime::{
+    helper_deopt_begin, helper_deopt_value, helper_get_number, helper_get_object, helper_set_slot,
+};
 
 use crate::avm2::activation::Activation;
 use crate::avm2::class::Class;
@@ -11,6 +16,8 @@ use crate::avm2::function::FunctionArgs;
 use crate::avm2::method::Method;
 use crate::avm2::value::Value;
 use analysis::{RetKind, Ty, analyze};
+use gc_arena::Mutation;
+use runtime::{Entry, to_value, with_runtime};
 use std::cell::{Cell, RefCell};
 use swf::avm2::types::MethodFlags as AbcMethodFlags;
 
@@ -23,6 +30,7 @@ thread_local! {
     static BACKEND: RefCell<Option<Box<dyn JitBackend>>> = const { RefCell::new(None) };
     static STATS: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
     static COMPILED: RefCell<Vec<CompiledInfo>> = const { RefCell::new(Vec::new()) };
+    static DEOPTS: Cell<u32> = const { Cell::new(0) };
 }
 
 #[derive(Clone)]
@@ -66,9 +74,18 @@ pub fn jit_stats() -> (u32, u32) {
     STATS.with(|s| s.get())
 }
 
+pub fn jit_deopts() -> u32 {
+    DEOPTS.with(|d| d.get())
+}
+
 pub enum JitOutcome<'gc> {
     NotHandled,
     Done(Value<'gc>),
+    Resume {
+        ip: usize,
+        locals: Vec<Value<'gc>>,
+        stack: Vec<Value<'gc>>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,8 +122,20 @@ fn num_kind<'gc>(
     }
 }
 
+fn is_object_class<'gc>(activation: &mut Activation<'_, 'gc>, class: Class<'gc>) -> bool {
+    let defs = activation.avm2().class_defs();
+    class != defs.object
+        && class != defs.number
+        && class != defs.int
+        && class != defs.uint
+        && class != defs.boolean
+        && class != defs.string
+        && class != defs.void
+}
+
 pub struct Invocation<'a, 'gc> {
     pub method: Method<'gc>,
+    pub receiver: Value<'gc>,
     pub arguments: FunctionArgs<'a, 'gc>,
 }
 
@@ -114,7 +143,11 @@ pub fn try_exec<'gc>(
     invocation: Invocation<'_, 'gc>,
     activation: &mut Activation<'_, 'gc>,
 ) -> Result<JitOutcome<'gc>, Error<'gc>> {
-    let Invocation { method, arguments } = invocation;
+    let Invocation {
+        method,
+        receiver,
+        arguments,
+    } = invocation;
     let handle = match method.jit_state() {
         JitState::Failed => return Ok(JitOutcome::NotHandled),
         JitState::Counting(n) => {
@@ -156,43 +189,120 @@ pub fn try_exec<'gc>(
         return Ok(JitOutcome::NotHandled);
     };
     let ret_kind = info.ret;
+    let Value::Object(this) = receiver else {
+        return Ok(JitOutcome::NotHandled);
+    };
+    if let Some(class) = method.bound_class()
+        && !receiver.is_of_type(class)
+    {
+        return Ok(JitOutcome::NotHandled);
+    }
 
     let params = method.resolved_param_config();
     if arguments.len() != params.len() || params.len() > 8 {
         return Ok(JitOutcome::NotHandled);
     }
+    let mut objects: Vec<Entry> = with_runtime(|rt| std::mem::take(&mut rt.spare));
+    objects.clear();
+    let this_entry = Entry::new(this);
+    objects.push(this_entry);
     let mut args = [0.0f64; 9];
+    args[0] = this_entry.base;
     for (i, (arg, param)) in arguments.iter().zip(params.iter()).enumerate() {
-        let Some(kind) = num_kind(activation, param.param_type) else {
-            return Ok(JitOutcome::NotHandled);
-        };
-        let raw = match arg {
-            Value::Number(n) => n,
-            Value::Integer(n) => n as f64,
-            _ => return Ok(JitOutcome::NotHandled),
-        };
-        args[i + 1] = match kind {
-            NumKind::Number => raw,
-            NumKind::Int => to_i32(raw) as f64,
-            NumKind::Uint => to_i32(raw) as u32 as f64,
-        };
+        let slot = &mut args[i + 1];
+        match num_kind(activation, param.param_type) {
+            Some(kind) => {
+                let raw = match arg {
+                    Value::Number(n) => n,
+                    Value::Integer(n) => n as f64,
+                    _ => return Ok(JitOutcome::NotHandled),
+                };
+                *slot = match kind {
+                    NumKind::Number => raw,
+                    NumKind::Int => to_i32(raw) as f64,
+                    NumKind::Uint => to_i32(raw) as u32 as f64,
+                };
+            }
+            None => {
+                let Some(class) = param.param_type else {
+                    return Ok(JitOutcome::NotHandled);
+                };
+                match arg {
+                    Value::Null => *slot = -1.0,
+                    Value::Object(o) if arg.is_of_type(class) => {
+                        let entry = Entry::new(o);
+                        objects.push(entry);
+                        *slot = entry.base;
+                    }
+                    _ => return Ok(JitOutcome::NotHandled),
+                }
+            }
+        }
     }
 
-    let result = BACKEND.with(|b| {
+    let mc: *const Mutation<'gc> = activation.gc();
+    let backend = BACKEND.with(|b| {
         b.borrow()
             .as_ref()
-            .and_then(|backend| backend.call(handle, &args[..params.len() + 1]))
+            .map(|b| b.as_ref() as *const dyn JitBackend)
     });
+    let previous = with_runtime(|rt| {
+        (
+            std::mem::replace(&mut rt.objects, objects),
+            std::mem::replace(&mut rt.mc, mc.cast::<Mutation<'static>>()),
+            rt.deopt.take(),
+            std::mem::take(&mut rt.bad),
+        )
+    });
+    let result =
+        backend.and_then(|backend| unsafe { &*backend }.call(handle, &args[..params.len() + 1]));
+    let (objects, deopt, bad) = with_runtime(|rt| {
+        let objects = std::mem::replace(&mut rt.objects, previous.0);
+        rt.mc = previous.1;
+        let deopt = std::mem::replace(&mut rt.deopt, previous.2);
+        let bad = std::mem::replace(&mut rt.bad, previous.3);
+        (objects, deopt, bad)
+    });
+    if bad {
+        method.set_jit_state(JitState::Failed);
+    }
     let Some(result) = result else {
         method.set_jit_state(JitState::Failed);
         return Ok(JitOutcome::NotHandled);
     };
 
+    if let Some((ip, values)) = deopt {
+        DEOPTS.with(|d| d.set(d.get() + 1));
+        tracing::debug!("jit: deopt at ip {}", ip);
+        let num_locals = method.body().map(|b| b.num_locals as usize).unwrap_or(0);
+        let mut locals = Vec::with_capacity(num_locals);
+        let mut stack = Vec::new();
+        for (i, (kind, v)) in values.into_iter().enumerate() {
+            let value = to_value(&objects, kind, v);
+            if i < num_locals {
+                locals.push(value);
+            } else {
+                stack.push(value);
+            }
+        }
+        with_runtime(|rt| rt.spare = objects);
+        return Ok(JitOutcome::Resume {
+            ip: ip as usize,
+            locals,
+            stack,
+        });
+    }
+
     let value = match ret_kind {
-        RetKind::Void => return Ok(JitOutcome::Done(Value::Undefined)),
+        RetKind::Void => Value::Undefined,
         RetKind::Num => Value::Number(result),
         RetKind::Bool => Value::Bool(result != 0.0),
+        RetKind::Obj => to_value(&objects, 2, result),
     };
+    with_runtime(|rt| rt.spare = objects);
+    if ret_kind == RetKind::Void {
+        return Ok(JitOutcome::Done(value));
+    }
     match method.resolved_return_type() {
         Some(class) => Ok(JitOutcome::Done(value.coerce_to_type(activation, class)?)),
         None => Ok(JitOutcome::Done(value)),
@@ -235,16 +345,26 @@ fn compile<'gc>(method: Method<'gc>, activation: &mut Activation<'_, 'gc>) -> Op
     if num_locals < num_params + 1 {
         return None;
     }
-    let mut init = vec![Ty::Mixed];
+    let this_ty = match method.bound_class() {
+        Some(class) if is_object_class(activation, class) => Ty::Obj(class),
+        _ => Ty::Obj(activation.avm2().class_defs().object),
+    };
+    let mut init = vec![this_ty];
     for param in params {
-        num_kind(activation, param.param_type)?;
-        init.push(Ty::Num);
+        let t = match num_kind(activation, param.param_type) {
+            Some(_) => Ty::Num,
+            None => match param.param_type {
+                Some(class) if is_object_class(activation, class) => Ty::Obj(class),
+                _ => return None,
+            },
+        };
+        init.push(t);
     }
     while init.len() < num_locals as usize {
         init.push(Ty::Undef);
     }
     let ops = info.parsed_code.as_slice();
-    let an = match analyze(ops, init) {
+    let an = match analyze(activation, ops, init) {
         Ok(an) => an,
         Err(why) => {
             tracing::debug!("jit: reject {}: {}", name(), why);
