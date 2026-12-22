@@ -85,6 +85,8 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
     profiler: GpuProfiler,
 }
 
+const OFFSCREEN_TEXTURE_POOL_IDLE_FRAMES: u64 = 2;
+
 impl WgpuRenderBackend<SwapChainTarget> {
     #[cfg(target_family = "wasm")]
     pub async fn for_canvas(
@@ -669,7 +671,8 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
 
         self.active_frame
             .submit_for_target(&self.descriptors, &self.target, frame_output);
-        self.offscreen_texture_pool = TexturePool::new();
+        self.offscreen_texture_pool
+            .end_frame(OFFSCREEN_TEXTURE_POOL_IDLE_FRAMES);
         self.profiler
             .end_frame()
             .expect("Frame should end successfully");
