@@ -20,7 +20,7 @@ use crate::avm2::{
 };
 use crate::avm2_stub_method_context;
 use crate::backend::navigator::{
-    ErrorResponse, FetchReason, OwnedFuture, Request, SuccessResponse,
+    ErrorResponse, FetchReason, NavigationMethod, OwnedFuture, Request, SuccessResponse,
 };
 use crate::backend::ui::{
     DialogResultFuture, FileDialogResult, MultiDialogResultFuture, MultiFileDialogResult,
@@ -930,23 +930,53 @@ pub fn load_root_movie<'gc>(
     let player = uc.player_handle();
 
     Box::pin(async move {
-        let fetch = player.lock().unwrap().fetch(request, FetchReason::LoadSwf);
-        let response = fetch.await.map_err(|error| {
-            player
-                .lock()
-                .unwrap()
-                .ui()
-                .display_root_movie_download_failed_message(false, error.error.to_string());
-            error.error
-        })?;
-        let swf_url = response.url().into_owned();
-        let body = response.body().await.inspect_err(|error| {
+        let retry_url = (request.method() == NavigationMethod::Get && request.body().is_none())
+            .then(|| request.url().to_owned());
+        let mut request = request;
+        let mut retried = false;
+        let (swf_url, body) = loop {
+            let fetch = player.lock().unwrap().fetch(request, FetchReason::LoadSwf);
+            let response = fetch.await.map_err(|error| {
+                player
+                    .lock()
+                    .unwrap()
+                    .ui()
+                    .display_root_movie_download_failed_message(false, error.error.to_string());
+                error.error
+            })?;
+            let swf_url = response.url().into_owned();
+            let expected_length = response.expected_length().ok().flatten();
+            let body = response.body().await.inspect_err(|error| {
+                player
+                    .lock()
+                    .unwrap()
+                    .ui()
+                    .display_root_movie_download_failed_message(true, error.to_string());
+            })?;
+            let Some(expected_length) = expected_length.filter(|len| (body.len() as u64) < *len)
+            else {
+                break (swf_url, body);
+            };
+            if let Some(url) = retry_url.as_ref().filter(|_| !retried) {
+                tracing::warn!(
+                    "Root movie download incomplete ({} of {expected_length} bytes), retrying",
+                    body.len()
+                );
+                retried = true;
+                request = Request::get(url.clone());
+                continue;
+            }
+            let error = Error::FetchError(format!(
+                "Download incomplete: received {} of {expected_length} bytes",
+                body.len()
+            ));
             player
                 .lock()
                 .unwrap()
                 .ui()
                 .display_root_movie_download_failed_message(true, error.to_string());
-        })?;
+            return Err(error);
+        };
 
         // The spoofed root movie URL takes precedence over the actual URL.
         let spoofed_or_swf_url = player
