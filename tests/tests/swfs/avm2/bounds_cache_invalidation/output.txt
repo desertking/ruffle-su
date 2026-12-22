@@ -1,0 +1,17 @@
+initial: root 20x10, mid 20x10, outer 10x10
+again: root 20x10, mid 20x10, outer 10x10
+child moved: root 120x10, mid 120x10, outer 10x10
+child scaled: root 120x30, mid 120x30, outer 10x10
+grandchild graphics changed: root 150x150, mid 150x150, outer 10x10
+container graphics changed: root 250x150, mid 250x150, outer 10x10
+child added: root 500x150, mid 500x150, outer 10x10
+child removed: root 250x150, mid 250x150, outer 10x10
+bitmapData replaced: root 400x150, mid 400x150, outer 10x10
+children reordered: root 400x150, mid 400x150, outer 10x10
+child rotated: root 362.65x282.8, mid 362.65x282.8, outer 10x10
+outer before timeline: root 362.65x282.8, mid 362.65x282.8, outer 10x10
+timeline character replaced: root 362.65x282.8, mid 362.65x282.8, outer 40x40
+timeline child removed: root 362.65x282.8, mid 362.65x282.8, outer 0x0
+timeline rewound: root 362.65x282.8, mid 362.65x282.8, outer 10x10
+scrollRect applied: root 30x30, mid 30x30, outer 10x10
+scrollRect removed: root 362.65x282.8, mid 362.65x282.8, outer 10x10
