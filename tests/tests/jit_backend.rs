@@ -27,6 +27,16 @@ fn link(linker: &mut Linker<()>) -> Result<(), wasmi::errors::LinkerError> {
     linker.func_wrap(m, "deopt_value", |k: i32, v: f64| {
         ruffle_core::helper_deopt_value(k as u32, v)
     })?;
+    linker.func_wrap(m, "push_arg", |k: i32, v: f64| {
+        ruffle_core::helper_push_arg(k as u32, v)
+    })?;
+    linker.func_wrap(m, "call_method", |h: f64, d: i32, r: i32| -> f64 {
+        ruffle_core::helper_call_method(h, d as u32, r as u32)
+    })?;
+    linker.func_wrap(m, "status", || -> i32 { ruffle_core::helper_status() })?;
+    linker.func_wrap(m, "call_native", |id: i32| -> f64 {
+        ruffle_core::helper_call_native(id as u32)
+    })?;
     Ok(())
 }
 

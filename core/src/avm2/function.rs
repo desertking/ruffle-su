@@ -318,8 +318,11 @@ pub fn exec<'gc>(
 
             let invocation = crate::avm2::jit::Invocation {
                 method,
+                scope,
                 receiver,
                 arguments: user_arguments,
+                bound_superclass,
+                callee,
             };
             let resume = match crate::avm2::jit::try_exec(invocation, activation)? {
                 crate::avm2::jit::JitOutcome::Done(value) => return Ok(value),

@@ -106,12 +106,16 @@ pub(super) fn toi32_body() -> Vec<u8> {
 pub const IMPORT_MODULE: &str = "ruffle";
 pub const ENTRY_EXPORT: &str = "run";
 
-pub const HELPERS: [(&str, u32); 5] = [
+pub const HELPERS: [(&str, u32); 9] = [
     ("get_number", 2),
     ("get_object", 2),
     ("set_slot", 3),
     ("deopt_begin", 4),
     ("deopt_value", 5),
+    ("push_arg", 5),
+    ("call_method", 6),
+    ("status", 7),
+    ("call_native", 8),
 ];
 
 pub(super) const F_GET_NUM: u32 = 0;
@@ -119,4 +123,8 @@ pub(super) const F_GET_OBJ: u32 = 1;
 pub(super) const F_SET: u32 = 2;
 pub(super) const F_DEOPT_BEGIN: u32 = 3;
 pub(super) const F_DEOPT_VAL: u32 = 4;
-pub(super) const F_TOI32: u32 = 5;
+pub(super) const F_ARG: u32 = 5;
+pub(super) const F_CALL: u32 = 6;
+pub(super) const F_STATUS: u32 = 7;
+pub(super) const F_NATIVE: u32 = 8;
+pub(super) const F_TOI32: u32 = 9;
