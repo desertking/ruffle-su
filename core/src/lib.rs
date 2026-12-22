@@ -22,7 +22,7 @@ pub use avm2::jit::{
     helper_native_any, helper_outer, helper_pending, helper_pop_frame, helper_push_frame,
     helper_push_string, helper_resolve, helper_set, helper_set_coerce, helper_set_prop,
     helper_status, jit_deopts, jit_layout_debug, jit_stats, set_jit_backend,
-    set_jit_backend_factory, set_jit_frame_direct,
+    set_jit_backend_factory, set_jit_filter, set_jit_frame_direct,
 };
 mod avm_rng;
 mod binary_data;

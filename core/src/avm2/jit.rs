@@ -348,6 +348,10 @@ fn frame_direct() -> bool {
     FRAME_DIRECT.with(|f| f.get())
 }
 
+pub fn set_jit_filter(filter: Option<String>) {
+    FILTER.with(|f| *f.borrow_mut() = filter);
+}
+
 pub fn set_jit_frame_direct(on: bool) {
     FRAME_DIRECT.with(|f| f.set(on));
 }
@@ -457,6 +461,7 @@ thread_local! {
     static DEOPTS: Cell<u32> = const { Cell::new(0) };
     static GEN_IP: Cell<usize> = const { Cell::new(0) };
     static FRAME_DIRECT: Cell<bool> = const { Cell::new(true) };
+    static FILTER: RefCell<Option<String>> = const { RefCell::new(None) };
     static CONSTS: RefCell<Vec<Vec<Object<'static>>>> = const { RefCell::new(Vec::new()) };
     static CLASSES: RefCell<Vec<Class<'static>>> = const { RefCell::new(Vec::new()) };
     static STRINGS: RefCell<Vec<crate::string::AvmAtom<'static>>> = const { RefCell::new(Vec::new()) };
@@ -3674,6 +3679,19 @@ fn compile<'gc>(
         w.to_utf8_lossy().to_string()
     };
     if method.is_variadic() || method.is_function() {
+        return None;
+    }
+    let filtered = FILTER.with(|f| {
+        f.borrow().as_ref().is_some_and(|f| {
+            let n = name();
+            if let Some(skip) = f.strip_prefix('!') {
+                skip.split(',').any(|p| n.contains(p))
+            } else {
+                !f.split(',').any(|p| n.contains(p))
+            }
+        })
+    });
+    if filtered {
         return None;
     }
     let flags = method.method().flags;
