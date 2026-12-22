@@ -3326,7 +3326,9 @@ fn run_mouse_pick<'gc>(
                     None
                 }
             } else {
-                l.mouse_pick_avm1(context, *context.mouse_position, require_button_mode)
+                crate::display_object::with_hit_test_memo(|| {
+                    l.mouse_pick_avm1(context, *context.mouse_position, require_button_mode)
+                })
             }
         })
     })
