@@ -161,6 +161,10 @@ impl Color {
     /// * `self` - Must be in premultiplied form.
     /// * `source` - Must be in premultiplied form.
     #[must_use]
+    pub fn is_transparent_black(&self) -> bool {
+        self.r == 0 && self.g == 0 && self.b == 0 && self.a == 0
+    }
+
     pub fn blend_over(&self, source: &Self) -> Self {
         // The following formula was verified against Flash Player output across
         // the full 0..255 alpha range.
