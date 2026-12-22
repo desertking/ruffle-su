@@ -1,6 +1,7 @@
 use super::{NumKind, is_object_class, num_kind};
 use crate::avm2::activation::Activation;
 use crate::avm2::class::Class;
+use crate::avm2::object::{Object, TObject};
 use crate::avm2::op::Op;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -16,6 +17,7 @@ pub(super) enum Ty<'gc> {
     Num,
     Bool,
     Obj(Class<'gc>),
+    Const(u16),
     Null,
     Undef,
     Mixed,
@@ -26,13 +28,13 @@ impl Ty<'_> {
         matches!(self, Ty::Num | Ty::Bool)
     }
     pub(super) fn objectish(self) -> bool {
-        matches!(self, Ty::Obj(_) | Ty::Null)
+        matches!(self, Ty::Obj(_) | Ty::Null | Ty::Const(_))
     }
     pub(super) fn kind(self) -> Option<u32> {
         match self {
             Ty::Num => Some(0),
             Ty::Bool => Some(1),
-            Ty::Obj(_) | Ty::Null => Some(2),
+            Ty::Obj(_) | Ty::Null | Ty::Const(_) => Some(2),
             Ty::Undef => Some(3),
             Ty::Mixed => None,
         }
@@ -65,19 +67,23 @@ pub(super) struct St<'gc> {
 pub(super) struct Analysis<'gc> {
     pub(super) entry: Vec<Option<St<'gc>>>,
     pub(super) slots: Vec<Option<SlotKind<'gc>>>,
+    pub(super) calls: Vec<Option<u32>>,
+    pub(super) consts: Vec<Object<'gc>>,
     pub(super) block_starts: Vec<usize>,
     pub(super) ret: Option<RetKind>,
 }
 
 pub(super) fn slot_kind<'gc>(
     activation: &mut Activation<'_, 'gc>,
+    consts: &[Object<'gc>],
     receiver: Ty<'gc>,
     slot: usize,
 ) -> Option<SlotKind<'gc>> {
-    let Ty::Obj(class) = receiver else {
-        return None;
+    let vtable = match receiver {
+        Ty::Obj(class) => class.vtable(),
+        Ty::Const(i) => consts.get(i as usize)?.vtable(),
+        _ => return None,
     };
-    let vtable = class.vtable();
     let mut pc = vtable.slot_class(slot)?;
     let slot_class = pc.get_class(activation).ok()??;
     match num_kind(activation, Some(slot_class)) {
@@ -94,6 +100,39 @@ pub(super) fn slot_kind<'gc>(
     } else {
         None
     }
+}
+
+pub(super) type Native = crate::avm2::method::NativeMethodImpl;
+
+pub(super) fn natives() -> [(Native, u8); 18] {
+    use crate::avm2::globals::math;
+    [
+        (math::abs, 0x99),
+        (math::ceil, 0x9b),
+        (math::floor, 0x9c),
+        (math::sqrt, 0x9f),
+        (math::acos, 0),
+        (math::asin, 0),
+        (math::atan, 0),
+        (math::cos, 0),
+        (math::exp, 0),
+        (math::log, 0),
+        (math::sin, 0),
+        (math::tan, 0),
+        (math::round, 0),
+        (math::atan2, 0),
+        (math::max, 0),
+        (math::min, 0),
+        (math::pow, 0),
+        (math::random, 0),
+    ]
+}
+
+pub(super) fn native_id(method: Native) -> Option<u32> {
+    natives()
+        .iter()
+        .position(|(f, _)| std::ptr::fn_addr_eq(*f, method))
+        .map(|i| i as u32)
 }
 
 pub(super) fn identity_comparable<'gc>(activation: &mut Activation<'_, 'gc>, t: Ty<'gc>) -> bool {
@@ -186,6 +225,8 @@ pub(super) fn analyze<'gc>(
     let num_locals = init.len();
     let mut entry: Vec<Option<St<'gc>>> = vec![None; n];
     let mut slots: Vec<Option<SlotKind<'gc>>> = vec![None; n];
+    let mut calls: Vec<Option<u32>> = vec![None; n];
+    let mut consts: Vec<Object<'gc>> = Vec::new();
     let mut leaders = vec![false; n + 1];
     let mut ret: Option<RetKind> = None;
     leaders[0] = true;
@@ -255,8 +296,8 @@ pub(super) fn analyze<'gc>(
             }
             Op::GetSlot { index } => {
                 let r = pop!();
-                let k =
-                    slot_kind(activation, r, *index).ok_or_else(|| fail(ip, op, "slot type"))?;
+                let k = slot_kind(activation, &consts, r, *index)
+                    .ok_or_else(|| fail(ip, op, "slot type"))?;
                 slots[ip] = Some(k);
                 st.stack.push(read_ty(k));
             }
@@ -265,8 +306,8 @@ pub(super) fn analyze<'gc>(
             | Op::SetSlotCoerceI { index } => {
                 let v = pop!();
                 let r = pop!();
-                let mut k =
-                    slot_kind(activation, r, *index).ok_or_else(|| fail(ip, op, "slot type"))?;
+                let mut k = slot_kind(activation, &consts, r, *index)
+                    .ok_or_else(|| fail(ip, op, "slot type"))?;
                 if matches!(op, Op::SetSlotCoerceI { .. }) {
                     k = SlotKind::Int;
                 }
@@ -274,6 +315,82 @@ pub(super) fn analyze<'gc>(
                     return Err(fail(ip, op, &format!("slot write type {v:?}")));
                 }
                 slots[ip] = Some(k);
+            }
+            Op::CallMethod {
+                index,
+                num_args,
+                push_return_value,
+            } => {
+                for _ in 0..*num_args {
+                    let t = pop!();
+                    need!(t.kind().is_some(), "arg type");
+                }
+                let r = pop!();
+                let Ty::Obj(class) = r else {
+                    return Err(fail(ip, op, "call receiver"));
+                };
+                let callee = class
+                    .vtable()
+                    .get_method(*index)
+                    .ok_or_else(|| fail(ip, op, "no method"))?;
+                callee
+                    .resolve_info(activation)
+                    .map_err(|_| fail(ip, op, "resolve"))?;
+                let (ret_ty, code) = match callee.resolved_return_type() {
+                    Some(c) if c.is_builtin_void() => (Ty::Undef, 3),
+                    Some(c) => match num_kind(activation, Some(c)) {
+                        Some(_) => (Ty::Num, 0),
+                        None if c == activation.avm2().class_defs().boolean => (Ty::Bool, 1),
+                        None if is_object_class(activation, c) => (Ty::Obj(c), 2),
+                        None => {
+                            if *push_return_value {
+                                return Err(fail(ip, op, "return class"));
+                            }
+                            (Ty::Undef, 3)
+                        }
+                    },
+                    None => {
+                        if *push_return_value {
+                            return Err(fail(ip, op, "untyped return"));
+                        }
+                        (Ty::Undef, 3)
+                    }
+                };
+                calls[ip] = Some(code);
+                if *push_return_value {
+                    st.stack.push(ret_ty);
+                }
+            }
+            Op::GetScriptGlobals { script } => {
+                let globals = script
+                    .globals_if_initialized()
+                    .ok_or_else(|| fail(ip, op, "globals not initialized"))?;
+                let index = match consts.iter().position(|c| Object::ptr_eq(*c, globals)) {
+                    Some(i) => i,
+                    None => {
+                        consts.push(globals);
+                        consts.len() - 1
+                    }
+                };
+                calls[ip] = Some(index as u32);
+                st.stack.push(Ty::Const(index as u16));
+            }
+            Op::CallNative {
+                method,
+                num_args,
+                push_return_value,
+            } => {
+                let id = native_id(*method).ok_or_else(|| fail(ip, op, "unknown native"))?;
+                for _ in 0..*num_args {
+                    let t = pop!();
+                    need!(t.numeric(), "native arg");
+                }
+                let r = pop!();
+                need!(r.kind().is_some(), "native receiver");
+                calls[ip] = Some(id);
+                if *push_return_value {
+                    st.stack.push(Ty::Num);
+                }
             }
             Op::Pop => {
                 pop!();
@@ -451,6 +568,8 @@ pub(super) fn analyze<'gc>(
     Ok(Analysis {
         entry,
         slots,
+        calls,
+        consts,
         block_starts,
         ret,
     })
