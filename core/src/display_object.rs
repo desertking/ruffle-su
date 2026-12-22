@@ -38,6 +38,7 @@ mod interactive;
 mod loader_display;
 mod morph_shape;
 mod movie_clip;
+pub(crate) use movie_clip::with_hit_test_memo;
 mod stage;
 mod text;
 mod text_line;
