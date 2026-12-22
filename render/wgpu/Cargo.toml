@@ -35,6 +35,7 @@ swf = { path = "../../swf" }
 tracing = { workspace = true }
 wgpu = { workspace = true, features = ["naga-ir"] }
 wgpu-profiler = { workspace = true }
+web-time = "1.1.0"
 
 # desktop
 [target.'cfg(not(target_family = "wasm"))'.dependencies.futures]

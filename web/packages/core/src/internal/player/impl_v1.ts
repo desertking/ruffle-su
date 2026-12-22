@@ -4,7 +4,10 @@ import type {
     DataLoadOptions,
     URLLoadOptions,
 } from "../../public/config/index.js";
-import type { MovieMetadata } from "../../public/player/index.js";
+import type {
+    MovieMetadata,
+    PerfCounters,
+} from "../../public/player/index.js";
 
 export class PlayerV1Impl implements PlayerV1 {
     #inner: InnerPlayer;
@@ -23,6 +26,10 @@ export class PlayerV1Impl implements PlayerV1 {
 
     get metadata(): MovieMetadata | null {
         return this.#inner.metadata;
+    }
+
+    get perfCounters(): PerfCounters | null {
+        return this.#inner.perfCounters;
     }
 
     get loadedConfig(): URLLoadOptions | DataLoadOptions | null {

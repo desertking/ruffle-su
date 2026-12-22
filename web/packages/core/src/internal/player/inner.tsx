@@ -12,7 +12,11 @@ import {
     WindowMode,
     BfcacheBehavior,
 } from "../../public/config/index.js";
-import { MovieMetadata, ReadyState } from "../../public/player/index.js";
+import {
+    MovieMetadata,
+    PerfCounters,
+    ReadyState,
+} from "../../public/player/index.js";
 import { ruffleShadowTemplate } from "../ui/shadow-template.js";
 import { localizeElements, text, textAsParagraphs } from "../i18n.js";
 import { swfFileName } from "../../swf-utils.js";
@@ -1038,6 +1042,18 @@ export class InnerPlayer {
             return this.instance.is_playing();
         }
         return false;
+    }
+
+    get perfCounters(): PerfCounters | null {
+        if (!this.instance) {
+            return null;
+        }
+        const [readbacks, readbackMs, cpuDraws] = this.instance.perf_counters();
+        return {
+            readbacks: readbacks ?? 0,
+            readbackMs: readbackMs ?? 0,
+            cpuDraws: cpuDraws ?? 0,
+        };
     }
 
     /**
