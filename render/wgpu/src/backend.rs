@@ -890,6 +890,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         {
             self.cpu_raster_credit -= 1;
         }
+        ruffle_render::perf_counters::record_cpu_draw();
         Some(region)
     }
 

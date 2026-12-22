@@ -11,6 +11,7 @@ pub mod jpegxr;
 pub mod lines;
 pub mod matrix;
 pub mod matrix3d;
+pub mod perf_counters;
 pub mod perspective_projection;
 pub mod pixel_bender_support;
 // The `renderdoc` crate doesn't compile on apple platforms

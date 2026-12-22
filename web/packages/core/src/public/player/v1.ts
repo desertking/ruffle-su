@@ -3,6 +3,18 @@ import { DataLoadOptions, URLLoadOptions } from "../config/index.js";
 
 import { ReadyState } from "./index.js";
 
+/**
+ * Renderer performance counters, see {@link PlayerV1.perfCounters}.
+ */
+export interface PerfCounters {
+    /** Number of synchronous GPU readbacks. */
+    readbacks: number;
+    /** Milliseconds spent blocked on synchronous GPU readbacks. */
+    readbackMs: number;
+    /** Number of BitmapData.draw() calls that were rasterised on the CPU. */
+    cpuDraws: number;
+}
+
 export interface PlayerV1 {
     /**
      * Adds a handler for arbitrary "fs commands" from a movie in this player.
@@ -51,6 +63,14 @@ export interface PlayerV1 {
      * @returns The metadata of the movie, or `null` if the movie metadata has not yet loaded.
      */
     get metadata(): MovieMetadata | null;
+
+    /**
+     * Renderer performance counters for this page, such as the number of synchronous GPU readbacks
+     * and the time spent blocked on them.
+     *
+     * @returns The counters, or `null` if the player has not been initialised yet.
+     */
+    get perfCounters(): PerfCounters | null;
 
     /**
      * Reloads the player, as if you called {@link load} with the same config as the last time it was called.

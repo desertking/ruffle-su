@@ -5094,6 +5094,7 @@ dependencies = [
  "swf 0.5.0",
  "tracing",
  "web-sys",
+ "web-time",
  "wgpu",
  "wgpu-profiler",
 ]
