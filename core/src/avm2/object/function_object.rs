@@ -16,6 +16,7 @@ use gc_arena::barrier::unlock;
 use gc_arena::{Collect, Gc, GcWeak, Mutation, lock::Lock};
 use ruffle_common::utils::HasPrefixField;
 use ruffle_macros::istr;
+use std::cell::Cell;
 
 /// An Object which can be called to execute its function code.
 #[derive(Collect, Clone, Copy)]
@@ -47,13 +48,15 @@ pub struct FunctionObjectData<'gc> {
 
     /// Attached prototype (note: not the same thing as base object's proto)
     prototype: Lock<Option<Object<'gc>>>,
+
+    #[collect(require_static)]
+    prototype_pending: Cell<bool>,
 }
 
 impl<'gc> FunctionObject<'gc> {
     /// Construct a function from an ABC method and the current closure scope.
     ///
-    /// This associated constructor will also create and initialize an empty
-    /// `Object` prototype for the function. The given `receiver`, if supplied,
+    /// The given `receiver`, if supplied,
     /// will override any user-specified `this` parameter.
     ///
     /// It is the caller's responsibility to ensure that the `receiver` passed
@@ -68,24 +71,15 @@ impl<'gc> FunctionObject<'gc> {
         let fn_class = context.avm2.classes().function;
         let exec = BoundMethod::from_method(method, scope, receiver, bound_superclass_object);
 
-        let es3_proto = ScriptObject::new_object(context);
-
-        let function_object = FunctionObject(Gc::new(
+        FunctionObject(Gc::new(
             context.gc(),
             FunctionObjectData {
                 base: ScriptObjectData::new(fn_class),
                 exec,
-                prototype: Lock::new(Some(es3_proto)),
+                prototype: Lock::new(None),
+                prototype_pending: Cell::new(true),
             },
-        ));
-
-        let constructor_prop = istr!(context, "constructor");
-
-        // Set the constructor property on the prototype to point back to this function
-        es3_proto.set_dynamic_property(constructor_prop, function_object.into(), context.gc());
-        es3_proto.set_local_property_is_enumerable(context.gc(), constructor_prop, false);
-
-        function_object
+        ))
     }
 
     pub fn call(
@@ -113,7 +107,7 @@ impl<'gc> FunctionObject<'gc> {
 
         let object_class = activation.avm2().classes().object;
 
-        let prototype = if let Some(proto) = self.prototype() {
+        let prototype = if let Some(proto) = self.prototype(activation.context) {
             proto
         } else {
             let proto = object_class.prototype();
@@ -139,11 +133,22 @@ impl<'gc> FunctionObject<'gc> {
         }
     }
 
-    pub fn prototype(self) -> Option<Object<'gc>> {
+    pub fn prototype(self, context: &mut UpdateContext<'gc>) -> Option<Object<'gc>> {
+        if self.0.prototype_pending.get() {
+            let es3_proto = ScriptObject::new_object(context);
+            let constructor_prop = istr!(context, "constructor");
+
+            // Set the constructor property on the prototype to point back to this function
+            es3_proto.set_dynamic_property(constructor_prop, self.into(), context.gc());
+            es3_proto.set_local_property_is_enumerable(context.gc(), constructor_prop, false);
+
+            self.set_prototype(Some(es3_proto), context.gc());
+        }
         self.0.prototype.get()
     }
 
     pub fn set_prototype(&self, proto: Option<Object<'gc>>, mc: &Mutation<'gc>) {
+        self.0.prototype_pending.set(false);
         unlock!(Gc::write(mc, self.0), FunctionObjectData, prototype).set(proto);
     }
 
