@@ -1,4 +1,4 @@
-use super::analysis::{Analysis, Ty};
+use super::analysis::{Analysis, SlotKind, St, Ty};
 use super::wasm::*;
 use crate::avm2::op::Op;
 use std::cell::Cell;
@@ -15,17 +15,218 @@ impl Layout {
     }
 }
 
-pub(super) fn emit_truthy(c: &mut Code, local: u32, ty: Ty) -> Option<()> {
-    if !ty.numeric() {
+pub(super) fn emit_deopt(c: &mut Code, l: &Layout, ip: usize, st: &St<'_>) -> Option<()> {
+    c.i32c(ip as i32).op(0x10).u32(F_DEOPT_BEGIN);
+    for (i, t) in st.locals.iter().enumerate() {
+        c.i32c(t.kind()? as i32)
+            .get(i as u32)
+            .op(0x10)
+            .u32(F_DEOPT_VAL);
+    }
+    for (k, t) in st.stack.iter().enumerate() {
+        c.i32c(t.kind()? as i32)
+            .get(l.slot(k))
+            .op(0x10)
+            .u32(F_DEOPT_VAL);
+    }
+    c.f64c(0.0).op(0x0f);
+    Some(())
+}
+
+pub(super) fn emit_null_check(
+    c: &mut Code,
+    l: &Layout,
+    ip: usize,
+    st: &St<'_>,
+    local: u32,
+    ty: Ty<'_>,
+) -> Option<()> {
+    match ty {
+        Ty::Null => emit_deopt(c, l, ip, st),
+        Ty::Obj(_) => {
+            c.get(local).f64c(0.0).op(0x63).op(0x04).op(0x40);
+            emit_deopt(c, l, ip, st)?;
+            c.op(0x0b);
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn emit_sentinel_check(
+    c: &mut Code,
+    l: &Layout,
+    ip: usize,
+    st: &St<'_>,
+    local: u32,
+) -> Option<()> {
+    c.get(local).f64c(-1.5).op(0x63).op(0x04).op(0x40);
+    emit_deopt(c, l, ip, st)?;
+    c.op(0x0b);
+    Some(())
+}
+
+pub(super) fn emit_truthy(c: &mut Code, local: u32, ty: Ty<'_>) -> Option<()> {
+    if ty.objectish() {
+        c.get(local).f64c(0.0).op(0x66);
+    } else if ty.numeric() {
+        c.truthy(local);
+    } else {
         return None;
     }
-    c.truthy(local);
     Some(())
+}
+
+pub(super) struct SlotLoad<'gc> {
+    pub(super) kind: SlotKind<'gc>,
+    pub(super) receiver: u32,
+    pub(super) receiver_vn: u32,
+    pub(super) receiver_ty: Ty<'gc>,
+    pub(super) slot: u32,
+    pub(super) out: u32,
+}
+
+pub(super) fn emit_slot_load(
+    c: &mut Code,
+    vc: &mut Cache,
+    l: &Layout,
+    ip: usize,
+    st: &St<'_>,
+    temp_base: u32,
+    load: SlotLoad<'_>,
+) -> Option<u32> {
+    if let Some((vn, t)) = vc.lookup(load.receiver_vn, load.slot) {
+        c.get(temp_base + t).set(load.out);
+        return Some(vn);
+    }
+    if !vc.checked.contains(&load.receiver_vn) {
+        emit_null_check(c, l, ip, st, load.receiver, load.receiver_ty)?;
+        vc.checked.push(load.receiver_vn);
+    }
+    let f = if matches!(load.kind, SlotKind::Obj(_)) {
+        F_GET_OBJ
+    } else {
+        F_GET_NUM
+    };
+    let t = vc.temp();
+    c.get(load.receiver)
+        .i32c(load.slot as i32)
+        .op(0x10)
+        .u32(f)
+        .set(temp_base + t);
+    if f == F_GET_OBJ {
+        emit_sentinel_check(c, l, ip, st, temp_base + t)?;
+    }
+    c.get(temp_base + t).set(load.out);
+    let vn = vc.fresh();
+    vc.loads.push((load.receiver_vn, load.slot, vn, t));
+    Some(vn)
+}
+
+pub(super) struct Cache {
+    next_vn: u32,
+    locals: Vec<u32>,
+    stack: Vec<u32>,
+    loads: Vec<(u32, u32, u32, u32)>,
+    checked: Vec<u32>,
+    next_temp: u32,
+    max_temp: u32,
+}
+
+impl Cache {
+    fn fresh(&mut self) -> u32 {
+        self.next_vn += 1;
+        self.next_vn
+    }
+    fn reset(&mut self, num_locals: usize, depth: usize) {
+        self.locals.clear();
+        self.stack.clear();
+        for _ in 0..num_locals {
+            let v = self.fresh();
+            self.locals.push(v);
+        }
+        for _ in 0..depth {
+            let v = self.fresh();
+            self.stack.push(v);
+        }
+        self.loads.clear();
+        self.checked.clear();
+        self.next_temp = 0;
+    }
+    fn temp(&mut self) -> u32 {
+        let t = self.next_temp;
+        self.next_temp += 1;
+        self.max_temp = self.max_temp.max(self.next_temp);
+        t
+    }
+    fn lookup(&self, recv: u32, slot: u32) -> Option<(u32, u32)> {
+        self.loads
+            .iter()
+            .find(|e| e.0 == recv && e.1 == slot)
+            .map(|e| (e.2, e.3))
+    }
+    fn pop(&mut self, n: usize) {
+        for _ in 0..n {
+            self.stack.pop();
+        }
+    }
+    fn push_fresh(&mut self, n: usize) {
+        for _ in 0..n {
+            let v = self.fresh();
+            self.stack.push(v);
+        }
+    }
+}
+
+pub(super) fn vn_effect(op: &Op<'_>) -> (usize, usize) {
+    match op {
+        Op::PushDouble { .. }
+        | Op::PushInt { .. }
+        | Op::PushUint { .. }
+        | Op::PushTrue
+        | Op::PushFalse
+        | Op::PushNull => (0, 1),
+        Op::Pop | Op::IfTrue { .. } | Op::IfFalse { .. } | Op::PopJump { .. } => (1, 0),
+        Op::ReturnValue { .. } => (1, 0),
+        Op::Add { .. }
+        | Op::AddI
+        | Op::Subtract { .. }
+        | Op::SubtractI
+        | Op::Multiply
+        | Op::MultiplyI
+        | Op::Divide
+        | Op::BitAnd
+        | Op::BitOr
+        | Op::BitXor
+        | Op::LShift
+        | Op::RShift
+        | Op::URShift
+        | Op::LessThan
+        | Op::LessEquals
+        | Op::GreaterThan
+        | Op::GreaterEquals
+        | Op::Equals
+        | Op::StrictEquals
+        | Op::CoerceDSwapPop
+        | Op::CoerceISwapPop
+        | Op::CoerceUSwapPop => (2, 1),
+        Op::Negate
+        | Op::NegateI
+        | Op::Increment
+        | Op::IncrementI
+        | Op::Decrement
+        | Op::DecrementI
+        | Op::BitNot
+        | Op::Not
+        | Op::CoerceI
+        | Op::CoerceU => (1, 1),
+        _ => (0, 0),
+    }
 }
 
 pub(super) fn generate(
     ops: &[Op<'_>],
-    an: &Analysis,
+    an: &Analysis<'_>,
     num_params: u32,
     num_locals: u32,
     max_stack: u32,
@@ -40,6 +241,7 @@ pub(super) fn generate(
     };
     let pc = l.pc;
     let budget = l.budget;
+    let temp_base = budget + 1;
     let nblocks = an.block_starts.len() as u32;
     let mut block_of = vec![0u32; ops.len()];
     for (b, &start) in an.block_starts.iter().enumerate() {
@@ -50,6 +252,15 @@ pub(super) fn generate(
     }
 
     let mut c = Code { bytes: Vec::new() };
+    let mut vc = Cache {
+        next_vn: 0,
+        locals: Vec::new(),
+        stack: Vec::new(),
+        loads: Vec::new(),
+        checked: Vec::new(),
+        next_temp: 0,
+        max_temp: 0,
+    };
 
     for i in 0..extra_locals {
         c.f64c(f64::NAN).set(wasm_params + i);
@@ -71,21 +282,31 @@ pub(super) fn generate(
         c.op(0x0b);
         let end = an.block_starts.get(b + 1).copied().unwrap_or(ops.len());
         let loop_depth = nblocks - 1 - b as u32;
-        let jump = |c: &mut Code, target: usize, extra: u32| {
-            let tb = block_of[target];
-            c.i32c(tb as i32).set(pc);
-            if tb <= b as u32 {
-                c.get(budget).i32c(1).op(0x6b).op(0x22).u32(budget).op(0x45);
-                c.op(0x04).op(0x40).op(0x00).op(0x0b);
-            }
-            c.op(0x0c).u32(loop_depth + extra);
-        };
+        let jump =
+            |c: &mut Code, target: usize, extra: u32, ip: usize, st: &St<'_>| -> Option<()> {
+                let tb = block_of[target];
+                c.i32c(tb as i32).set(pc);
+                if tb <= b as u32 {
+                    c.get(budget).i32c(1).op(0x6b).op(0x22).u32(budget).op(0x45);
+                    c.op(0x04).op(0x40);
+                    emit_deopt(c, &l, ip, st)?;
+                    c.op(0x0b);
+                }
+                c.op(0x0c).u32(loop_depth + extra);
+                Some(())
+            };
+        let mut in_sync = false;
         for ip in start..end {
             progress.set(ip);
             let Some(st) = &an.entry[ip] else {
+                in_sync = false;
                 continue;
             };
             let d = st.stack.len();
+            if !in_sync || vc.stack.len() != d {
+                vc.reset(num_locals as usize, d);
+                in_sync = true;
+            }
             let slot = |k: usize| l.slot(k);
             let op = &ops[ip];
             match op {
@@ -104,6 +325,9 @@ pub(super) fn generate(
                 Op::PushFalse => {
                     c.f64c(0.0).set(slot(d));
                 }
+                Op::PushNull => {
+                    c.f64c(-1.0).set(slot(d));
+                }
                 Op::Pop
                 | Op::Nop
                 | Op::Debug { .. }
@@ -113,21 +337,96 @@ pub(super) fn generate(
                 | Op::CoerceD => {}
                 Op::Dup => {
                     c.get(slot(d - 1)).set(slot(d));
+                    let v = *vc.stack.last()?;
+                    vc.stack.push(v);
+                    continue;
                 }
                 Op::Swap => {
                     c.get(slot(d - 1))
                         .get(slot(d - 2))
                         .set(slot(d - 1))
                         .set(slot(d - 2));
+                    let n = vc.stack.len();
+                    vc.stack.swap(n - 1, n - 2);
+                    continue;
                 }
                 Op::GetLocal { index } => {
                     c.get(*index).set(slot(d));
+                    let v = vc.locals[*index as usize];
+                    vc.stack.push(v);
+                    continue;
                 }
                 Op::SetLocal { index } | Op::StoreLocal { index } => {
                     c.get(slot(d - 1)).set(*index);
+                    let v = *vc.stack.last()?;
+                    vc.locals[*index as usize] = v;
+                    if matches!(op, Op::SetLocal { .. }) {
+                        vc.stack.pop();
+                    }
+                    continue;
                 }
                 Op::Kill { index } => {
                     c.f64c(f64::NAN).set(*index);
+                    vc.locals[*index as usize] = vc.fresh();
+                    continue;
+                }
+                Op::GetSlot { index } => {
+                    let k = an.slots[ip]?;
+                    let recv_vn = vc.stack.pop()?;
+                    let load = SlotLoad {
+                        kind: k,
+                        receiver: slot(d - 1),
+                        receiver_vn: recv_vn,
+                        receiver_ty: st.stack[d - 1],
+                        slot: *index as u32,
+                        out: slot(d - 1),
+                    };
+                    let vn = emit_slot_load(&mut c, &mut vc, &l, ip, st, temp_base, load)?;
+                    vc.stack.push(vn);
+                    continue;
+                }
+                Op::SetSlot { index }
+                | Op::SetSlotNoCoerce { index }
+                | Op::SetSlotCoerceI { index } => {
+                    let k = an.slots[ip]?;
+                    let recv_vn = vc.stack[d - 2];
+                    if !vc.checked.contains(&recv_vn) {
+                        emit_null_check(&mut c, &l, ip, st, slot(d - 2), st.stack[d - 2])?;
+                        vc.checked.push(recv_vn);
+                    }
+                    let vt = st.stack[d - 1];
+                    c.get(slot(d - 2)).i32c(*index as i32);
+                    let kind = match k {
+                        SlotKind::Number => {
+                            c.get(slot(d - 1));
+                            0
+                        }
+                        SlotKind::Int => {
+                            c.get(slot(d - 1)).toi32().op(0xb7);
+                            1
+                        }
+                        SlotKind::Obj(_) => {
+                            c.get(slot(d - 1));
+                            2
+                        }
+                        SlotKind::Bool => {
+                            if vt == Ty::Bool {
+                                c.get(slot(d - 1));
+                            } else {
+                                c.truthy(slot(d - 1)).op(0xb8);
+                            }
+                            3
+                        }
+                        SlotKind::Uint => {
+                            c.get(slot(d - 1)).toi32().op(0xb8);
+                            4
+                        }
+                    };
+                    c.i32c(kind).op(0x10).u32(F_SET);
+                    let s = *index as u32;
+                    vc.loads.retain(|e| e.1 != s);
+                    vc.pop(2);
+                    continue;
                 }
                 Op::IncLocal { index } | Op::DecLocal { index } => {
                     let o = if matches!(op, Op::IncLocal { .. }) {
@@ -136,6 +435,8 @@ pub(super) fn generate(
                         0xa1
                     };
                     c.get(*index).f64c(1.0).op(o).set(*index);
+                    vc.locals[*index as usize] = vc.fresh();
+                    continue;
                 }
                 Op::IncLocalI { index } | Op::DecLocalI { index } => {
                     let o = if matches!(op, Op::IncLocalI { .. }) {
@@ -144,6 +445,8 @@ pub(super) fn generate(
                         0x6b
                     };
                     c.get(*index).toi32().i32c(1).op(o).op(0xb7).set(*index);
+                    vc.locals[*index as usize] = vc.fresh();
+                    continue;
                 }
                 Op::Add { .. } | Op::Subtract { .. } | Op::Multiply | Op::Divide => {
                     let o = match op {
@@ -266,11 +569,11 @@ pub(super) fn generate(
                         c.op(0x45);
                     }
                     c.op(0x04).op(0x40);
-                    jump(&mut c, *offset, 1);
+                    jump(&mut c, *offset, 1, ip, st)?;
                     c.op(0x0b);
                 }
                 Op::Jump { offset } | Op::PopJump { offset } => {
-                    jump(&mut c, *offset, 0);
+                    jump(&mut c, *offset, 0, ip, st)?;
                 }
                 Op::ReturnValue { .. } => {
                     c.get(slot(d - 1)).op(0x0f);
@@ -280,6 +583,9 @@ pub(super) fn generate(
                 }
                 _ => return None,
             }
+            let (pops, pushes) = vn_effect(op);
+            vc.pop(pops);
+            vc.push_fresh(pushes);
         }
     }
     c.op(0x0b).op(0x00).op(0x0b);
@@ -289,23 +595,33 @@ pub(super) fn generate(
     if extra_locals + max_stack > 0 {
         groups += 1;
     }
+    if vc.max_temp > 0 {
+        groups += 1;
+    }
     body.u32(groups);
     if extra_locals + max_stack > 0 {
         body.u32(extra_locals + max_stack).op(F64);
     }
     body.u32(2).op(I32);
+    if vc.max_temp > 0 {
+        body.u32(vc.max_temp).op(F64);
+    }
     body.bytes.extend_from_slice(&c.bytes);
     let main_body = body.bytes;
 
     let mut module = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
     let mut types = Code { bytes: Vec::new() };
-    types.u32(2);
+    types.u32(6);
     types.op(0x60).u32(1).op(F64).u32(1).op(I32);
     types.op(0x60).u32(wasm_params);
     for _ in 0..wasm_params {
         types.op(F64);
     }
     types.u32(1).op(F64);
+    types.op(0x60).u32(2).op(F64).op(I32).u32(1).op(F64);
+    types.op(0x60).u32(4).op(F64).op(I32).op(F64).op(I32).u32(0);
+    types.op(0x60).u32(1).op(I32).u32(0);
+    types.op(0x60).u32(2).op(I32).op(F64).u32(0);
     section(&mut module, 1, &types.bytes);
     let mut imports = Code { bytes: Vec::new() };
     imports.u32(HELPERS.len() as u32);

@@ -318,13 +318,16 @@ pub fn exec<'gc>(
 
             let invocation = crate::avm2::jit::Invocation {
                 method,
+                receiver,
                 arguments: user_arguments,
             };
-            if let crate::avm2::jit::JitOutcome::Done(value) =
-                crate::avm2::jit::try_exec(invocation, activation)?
-            {
-                return Ok(value);
-            }
+            let resume = match crate::avm2::jit::try_exec(invocation, activation)? {
+                crate::avm2::jit::JitOutcome::Done(value) => return Ok(value),
+                crate::avm2::jit::JitOutcome::NotHandled => None,
+                crate::avm2::jit::JitOutcome::Resume { ip, locals, stack } => {
+                    Some((ip, locals, stack))
+                }
+            };
 
             // We must initialize the stack frame here so the lifetime works out
             let stack = activation.context.avm2.stack;
@@ -365,9 +368,22 @@ pub fn exec<'gc>(
                 span
             };
 
+            let start_ip = match resume {
+                Some((ip, locals, stack)) => {
+                    for (i, value) in locals.into_iter().enumerate() {
+                        activation.set_local_register(i as u32, value);
+                    }
+                    for value in stack {
+                        activation.push_stack(value);
+                    }
+                    ip
+                }
+                None => 0,
+            };
+
             activation.context.avm2.push_call(mc, method);
 
-            let result = activation.run_actions(method);
+            let result = activation.run_actions_from(method, start_ip);
 
             activation.cleanup();
 
