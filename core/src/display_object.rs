@@ -2099,6 +2099,9 @@ pub trait TDisplayObject<'gc>:
     #[no_dynamic]
     fn set_parent(self, context: &mut UpdateContext<'gc>, parent: Option<DisplayObject<'gc>>) {
         let had_parent = self.parent().is_some();
+        if parent.is_some() && self.avm1_pending_removal() {
+            context.avm1.queue_pending_removals();
+        }
         let write = Gc::write(context.gc(), self.base());
         DisplayObjectBase::set_parent_ignoring_orphan_list(write, parent);
         let parent_removed = had_parent && parent.is_none();
