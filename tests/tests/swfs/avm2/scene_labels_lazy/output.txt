@@ -1,0 +1,9 @@
+name: '', numFrames: 3
+same array: true
+label first at 1
+label third at 3
+scenes: 1, fresh object: true
+labels via scenes: 2, fresh labels: true
+custom labels: null
+given labels kept: true
+currentLabels: 2
