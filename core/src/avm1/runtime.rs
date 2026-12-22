@@ -87,6 +87,8 @@ pub struct Avm1<'gc> {
     /// The list of all movie clips in execution order.
     clip_exec_list: Option<MovieClip<'gc>>,
 
+    removals_queued: bool,
+
     /// If getBounds / getRect is called on a MovieClip with invalid bounds and the
     /// target space is identical to the origin space, but the target is not the
     /// MovieClip itself, the call can return either the default invalid rectangle
@@ -126,6 +128,7 @@ impl<'gc> Avm1<'gc> {
             max_recursion_depth: 255,
             has_mouse_listener: false,
             clip_exec_list: None,
+            removals_queued: false,
 
             use_new_invalid_bounds_value: false,
             lazy_initialized_prototypes: Vec::new(),
@@ -334,6 +337,10 @@ impl<'gc> Avm1<'gc> {
 
     /// Returns true if the `Mouse` object has a listener registered.
     /// Used to prevent mouse wheel scrolling on web.
+    pub fn queue_pending_removals(&mut self) {
+        self.removals_queued = true;
+    }
+
     pub fn has_mouse_listener(&self) -> bool {
         self.has_mouse_listener
     }
@@ -465,6 +472,10 @@ impl<'gc> Avm1<'gc> {
     /// Remove all display objects pending removal
     /// See [`find_display_objects_pending_removal`] for details
     fn remove_pending(context: &mut UpdateContext<'gc>) {
+        if !std::mem::take(&mut context.avm1.removals_queued) {
+            return;
+        }
+
         // Storage for objects to remove
         // Have to do this in two passes to avoid borrow-mut while already borrowed
         let mut out = Vec::new();
