@@ -519,25 +519,31 @@ pub fn color_transform<'gc>(
     let x_max = x_max.min(target.width());
     let y_max = y_max.min(target.height());
 
-    if x_max == 0 || y_max == 0 || x_min == x_max || y_min == y_max {
+    if x_min >= x_max || y_min >= y_max {
         return;
     }
 
     let target = target.sync(renderer);
     let mut write = target.borrow_mut(mc);
     let transparency = write.transparency();
+    let width = write.width();
+    let mut previous = None;
 
     for y in y_min..y_max {
-        for x in x_min..x_max {
-            let color = write.get_pixel32_raw(x, y).to_un_multiplied_alpha();
+        let start = y * width;
+        let row = &mut write.raw_pixels_mut()[(start + x_min) as usize..(start + x_max) as usize];
+        for pixel in row {
+            if let Some((input, output)) = previous
+                && *pixel == input
+            {
+                *pixel = output;
+                continue;
+            }
 
-            let color = color_transform * swf::Color::from(color);
-
-            write.set_pixel32_raw(
-                x,
-                y,
-                Color::from(color).to_premultiplied_alpha(transparency),
-            )
+            let color = color_transform * swf::Color::from(pixel.to_un_multiplied_alpha());
+            let output = Color::from(color).to_premultiplied_alpha(transparency);
+            previous = Some((*pixel, output));
+            *pixel = output;
         }
     }
     write.set_cpu_dirty(
