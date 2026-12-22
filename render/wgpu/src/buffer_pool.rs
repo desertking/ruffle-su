@@ -8,10 +8,13 @@ use std::sync::{Arc, Mutex, Weak};
 type PoolInner<T> = Mutex<Vec<T>>;
 type Constructor<Type, Description> = Box<dyn Fn(&Descriptors, &Description) -> Type>;
 
+type TextureBufferPool = BufferPool<(wgpu::Texture, wgpu::TextureView), AlwaysCompatible>;
+
 #[derive(Debug, Default)]
 pub struct TexturePool {
-    pools: FnvHashMap<TextureKey, BufferPool<(wgpu::Texture, wgpu::TextureView), AlwaysCompatible>>,
-    globals_cache: FnvHashMap<GlobalsKey, Arc<Globals>>,
+    pools: FnvHashMap<TextureKey, (TextureBufferPool, u64)>,
+    globals_cache: FnvHashMap<GlobalsKey, (Arc<Globals>, u64)>,
+    frame: u64,
 }
 
 impl TexturePool {
@@ -33,7 +36,8 @@ impl TexturePool {
             format,
             sample_count,
         };
-        let pool = self.pools.entry(key).or_insert_with(|| {
+        let frame = self.frame;
+        let (pool, last_used) = self.pools.entry(key).or_insert_with(|| {
             let label = if cfg!(feature = "render_debug_labels") {
                 use std::sync::atomic::{AtomicU32, Ordering};
                 static ID_COUNT: AtomicU32 = AtomicU32::new(0);
@@ -42,22 +46,34 @@ impl TexturePool {
             } else {
                 None
             };
-            BufferPool::new(Box::new(move |descriptors, _description| {
-                let texture = descriptors.device.create_texture(&wgpu::TextureDescriptor {
-                    label: label.as_deref(),
-                    size,
-                    mip_level_count: 1,
-                    sample_count,
-                    dimension: wgpu::TextureDimension::D2,
-                    format,
-                    view_formats: &[format],
-                    usage,
-                });
-                let view = texture.create_view(&Default::default());
-                (texture, view)
-            }))
+            let pool: TextureBufferPool =
+                BufferPool::new(Box::new(move |descriptors, _description| {
+                    let texture = descriptors.device.create_texture(&wgpu::TextureDescriptor {
+                        label: label.as_deref(),
+                        size,
+                        mip_level_count: 1,
+                        sample_count,
+                        dimension: wgpu::TextureDimension::D2,
+                        format,
+                        view_formats: &[format],
+                        usage,
+                    });
+                    let view = texture.create_view(&Default::default());
+                    (texture, view)
+                }));
+            (pool, frame)
         });
+        *last_used = frame;
         pool.take(descriptors, AlwaysCompatible)
+    }
+
+    pub fn end_frame(&mut self, max_idle_frames: u64) {
+        let frame = self.frame;
+        self.pools
+            .retain(|_, (_, last_used)| frame - *last_used < max_idle_frames);
+        self.globals_cache
+            .retain(|_, (_, last_used)| frame - *last_used < max_idle_frames);
+        self.frame += 1;
     }
 
     pub fn get_globals(
@@ -66,20 +82,26 @@ impl TexturePool {
         viewport_width: u32,
         viewport_height: u32,
     ) -> Arc<Globals> {
-        self.globals_cache
+        let frame = self.frame;
+        let (globals, last_used) = self
+            .globals_cache
             .entry(GlobalsKey {
                 viewport_width,
                 viewport_height,
             })
             .or_insert_with(|| {
-                Arc::new(Globals::new(
-                    &descriptors.device,
-                    &descriptors.bind_layouts.globals,
-                    viewport_width,
-                    viewport_height,
-                ))
-            })
-            .clone()
+                (
+                    Arc::new(Globals::new(
+                        &descriptors.device,
+                        &descriptors.bind_layouts.globals,
+                        viewport_width,
+                        viewport_height,
+                    )),
+                    frame,
+                )
+            });
+        *last_used = frame;
+        globals.clone()
     }
 }
 
@@ -213,5 +235,92 @@ impl<Type, Description: BufferDescription> Deref for PoolEntry<Type, Description
 
     fn deref(&self) -> &Self::Target {
         self.item.as_ref().expect("Item should exist until dropped")
+    }
+}
+
+#[cfg(all(test, not(target_family = "wasm")))]
+mod tests {
+    use super::*;
+    use crate::backend::{create_wgpu_instance, request_adapter_and_device};
+
+    fn descriptors() -> Option<Descriptors> {
+        let instance =
+            create_wgpu_instance(wgpu::Backends::all(), wgpu::BackendOptions::default(), None);
+        let (adapter, device, queue) = futures::executor::block_on(request_adapter_and_device(
+            wgpu::Backends::all(),
+            &instance,
+            None,
+            wgpu::PowerPreference::default(),
+        ))
+        .ok()?;
+        Some(Descriptors::new(instance, adapter, device, queue))
+    }
+
+    fn take(
+        pool: &mut TexturePool,
+        descriptors: &Descriptors,
+        width: u32,
+    ) -> PoolEntry<(wgpu::Texture, wgpu::TextureView), AlwaysCompatible> {
+        pool.get_texture(
+            descriptors,
+            wgpu::Extent3d {
+                width,
+                height: 16,
+                depth_or_array_layers: 1,
+            },
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            wgpu::TextureFormat::Rgba8Unorm,
+            1,
+        )
+    }
+
+    #[test]
+    fn textures_are_reused_across_frames_until_idle() {
+        let Some(descriptors) = descriptors() else {
+            eprintln!("Skipping: no wgpu adapter");
+            return;
+        };
+        let mut pool = TexturePool::new();
+
+        let first = take(&mut pool, &descriptors, 16).0.clone();
+        pool.end_frame(2);
+        let reused = take(&mut pool, &descriptors, 16).0.clone();
+        assert_eq!(first, reused);
+
+        let concurrent_a = take(&mut pool, &descriptors, 16);
+        let concurrent_b = take(&mut pool, &descriptors, 16);
+        assert_ne!(concurrent_a.0, concurrent_b.0);
+        drop(concurrent_a);
+        drop(concurrent_b);
+
+        pool.end_frame(2);
+        let _ = take(&mut pool, &descriptors, 32);
+        pool.end_frame(2);
+        let _ = take(&mut pool, &descriptors, 32);
+        pool.end_frame(2);
+        assert_eq!(pool.pools.len(), 1);
+        let recreated = take(&mut pool, &descriptors, 16).0.clone();
+        assert_ne!(first, recreated);
+    }
+
+    #[test]
+    fn globals_are_kept_while_in_use() {
+        let Some(descriptors) = descriptors() else {
+            eprintln!("Skipping: no wgpu adapter");
+            return;
+        };
+        let mut pool = TexturePool::new();
+
+        let first = pool.get_globals(&descriptors, 10, 20);
+        pool.end_frame(2);
+        assert!(Arc::ptr_eq(&first, &pool.get_globals(&descriptors, 10, 20)));
+        pool.end_frame(2);
+        pool.end_frame(2);
+        pool.end_frame(2);
+        assert!(pool.globals_cache.is_empty());
+        assert!(!Arc::ptr_eq(
+            &first,
+            &pool.get_globals(&descriptors, 10, 20)
+        ));
     }
 }
