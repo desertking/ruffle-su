@@ -387,6 +387,20 @@ pub(super) fn generate(
                     vc.locals[*index as usize] = vc.fresh();
                     continue;
                 }
+                Op::GetLocalSlot { local, slot: s } => {
+                    let load = SlotLoad {
+                        kind: an.slots[ip]?,
+                        receiver: *local,
+                        receiver_vn: vc.locals[*local as usize],
+                        receiver_ty: st.locals[*local as usize],
+                        slot: *s,
+                        out: slot(d),
+                    };
+                    let vn =
+                        emit_slot_load(&mut c, &mut vc, &l, ip, st, mem, addr, temp_base, load)?;
+                    vc.stack.push(vn);
+                    continue;
+                }
                 Op::GetSlot { index } => {
                     let k = an.slots[ip]?;
                     let recv_vn = vc.stack.pop()?;

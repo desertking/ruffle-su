@@ -196,7 +196,8 @@ pub(super) fn liveness(ops: &[Op<'_>], num_locals: usize) -> Vec<Vec<bool>> {
                         *l = false;
                     }
                 }
-                Op::GetLocal { index }
+                Op::GetLocalSlot { local: index, .. }
+                | Op::GetLocal { index }
                 | Op::IncLocal { index }
                 | Op::IncLocalI { index }
                 | Op::DecLocal { index }
@@ -293,6 +294,14 @@ pub(super) fn analyze<'gc>(
                 let t = st.locals[*index as usize];
                 need!(t.numeric() || t == Ty::Undef, "inc type");
                 st.locals[*index as usize] = Ty::Num;
+            }
+            Op::GetLocalSlot { local, slot } => {
+                need!(local_ok(*local), "local");
+                let r = st.locals[*local as usize];
+                let k = slot_kind(activation, &consts, r, *slot as usize)
+                    .ok_or_else(|| fail(ip, op, "slot type"))?;
+                slots[ip] = Some(k);
+                st.stack.push(read_ty(k));
             }
             Op::GetSlot { index } => {
                 let r = pop!();
