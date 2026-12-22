@@ -1,6 +1,8 @@
-use super::analysis::{Analysis, SlotKind, St, Ty};
+use super::analysis::{Analysis, SlotKind, St, Ty, natives};
 use super::wasm::*;
+use crate::avm2::object::TObject;
 use crate::avm2::op::Op;
+use gc_arena::Gc;
 use std::cell::Cell;
 
 pub(super) struct Layout {
@@ -43,6 +45,7 @@ pub(super) fn emit_null_check(
 ) -> Option<()> {
     match ty {
         Ty::Null => emit_deopt(c, l, ip, st),
+        Ty::Const(_) => Some(()),
         Ty::Obj(_) => {
             c.get(local).f64c(0.0).op(0x63).op(0x04).op(0x40);
             emit_deopt(c, l, ip, st)?;
@@ -428,6 +431,83 @@ pub(super) fn generate(
                     vc.pop(2);
                     continue;
                 }
+                Op::CallMethod {
+                    index,
+                    num_args,
+                    push_return_value,
+                } => {
+                    let code = an.calls[ip]?;
+                    let n = *num_args as usize;
+                    let recv = d - 1 - n;
+                    let recv_vn = vc.stack[recv];
+                    if !vc.checked.contains(&recv_vn) {
+                        emit_null_check(&mut c, &l, ip, st, slot(recv), st.stack[recv])?;
+                        vc.checked.push(recv_vn);
+                    }
+                    for k in 0..n {
+                        let t = st.stack[recv + 1 + k];
+                        c.i32c(t.kind()? as i32)
+                            .get(slot(recv + 1 + k))
+                            .op(0x10)
+                            .u32(F_ARG);
+                    }
+                    c.get(slot(recv))
+                        .i32c(*index as i32)
+                        .i32c(code as i32)
+                        .op(0x10)
+                        .u32(F_CALL);
+                    if *push_return_value {
+                        c.set(slot(recv));
+                    } else {
+                        c.op(0x1a);
+                    }
+                    c.op(0x10).u32(F_STATUS).op(0x04).op(0x40);
+                    c.f64c(0.0).op(0x0f);
+                    c.op(0x0b);
+                    vc.loads.clear();
+                    vc.pop(n + 1);
+                    if *push_return_value {
+                        vc.push_fresh(1);
+                    }
+                    continue;
+                }
+                Op::GetScriptGlobals { .. } => {
+                    let i = an.calls[ip]?;
+                    let base = Gc::as_ptr(an.consts.get(i as usize)?.gc_base()) as usize as f64;
+                    c.f64c(base).set(slot(d));
+                }
+                Op::CallNative {
+                    num_args,
+                    push_return_value,
+                    ..
+                } => {
+                    let id = an.calls[ip]?;
+                    let n = *num_args as usize;
+                    let recv = d - 1 - n;
+                    let inline = natives().get(id as usize)?.1;
+                    if inline != 0 && n == 1 {
+                        c.get(slot(recv + 1)).op(inline);
+                    } else {
+                        for k in 0..n {
+                            let t = st.stack[recv + 1 + k];
+                            c.i32c(t.kind()? as i32)
+                                .get(slot(recv + 1 + k))
+                                .op(0x10)
+                                .u32(F_ARG);
+                        }
+                        c.i32c(id as i32).op(0x10).u32(F_NATIVE);
+                    }
+                    if *push_return_value {
+                        c.set(slot(recv));
+                    } else {
+                        c.op(0x1a);
+                    }
+                    vc.pop(n + 1);
+                    if *push_return_value {
+                        vc.push_fresh(1);
+                    }
+                    continue;
+                }
                 Op::IncLocal { index } | Op::DecLocal { index } => {
                     let o = if matches!(op, Op::IncLocal { .. }) {
                         0xa0
@@ -611,7 +691,7 @@ pub(super) fn generate(
 
     let mut module = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
     let mut types = Code { bytes: Vec::new() };
-    types.u32(6);
+    types.u32(9);
     types.op(0x60).u32(1).op(F64).u32(1).op(I32);
     types.op(0x60).u32(wasm_params);
     for _ in 0..wasm_params {
@@ -622,6 +702,9 @@ pub(super) fn generate(
     types.op(0x60).u32(4).op(F64).op(I32).op(F64).op(I32).u32(0);
     types.op(0x60).u32(1).op(I32).u32(0);
     types.op(0x60).u32(2).op(I32).op(F64).u32(0);
+    types.op(0x60).u32(3).op(F64).op(I32).op(I32).u32(1).op(F64);
+    types.op(0x60).u32(0).u32(1).op(I32);
+    types.op(0x60).u32(1).op(I32).u32(1).op(F64);
     section(&mut module, 1, &types.bytes);
     let mut imports = Code { bytes: Vec::new() };
     imports.u32(HELPERS.len() as u32);

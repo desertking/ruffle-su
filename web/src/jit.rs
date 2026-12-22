@@ -28,6 +28,26 @@ pub fn ruffle_jit_deopt_value(kind: u32, value: f64) {
     ruffle_core::helper_deopt_value(kind, value)
 }
 
+#[wasm_bindgen]
+pub fn ruffle_jit_push_arg(kind: u32, value: f64) {
+    ruffle_core::helper_push_arg(kind, value)
+}
+
+#[wasm_bindgen]
+pub fn ruffle_jit_call_method(handle: f64, disp: u32, result_kind: u32) -> f64 {
+    ruffle_core::helper_call_method(handle, disp, result_kind)
+}
+
+#[wasm_bindgen]
+pub fn ruffle_jit_status() -> i32 {
+    ruffle_core::helper_status()
+}
+
+#[wasm_bindgen]
+pub fn ruffle_jit_call_native(id: u32) -> f64 {
+    ruffle_core::helper_call_native(id)
+}
+
 fn helper_imports() -> Option<Object> {
     let exports = wasm_bindgen::exports();
     let helpers = Object::new();
