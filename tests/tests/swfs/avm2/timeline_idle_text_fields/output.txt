@@ -1,0 +1,31 @@
+added a TextField to mid3, children: 4
+tick 1: a1=1 a2=1 a3=1 label3=
+tick 2: a1=1 a2=1 a3=1 label3=
+tick 3: a1=1 a2=1 a3=1 label3=
+tick 4: a1=1 a2=1 a3=1 label3=
+play() on a clip next to a timeline TextField
+tick 5: a1=2 a2=1 a3=1 label3=
+tick 6: a1=3 a2=1 a3=1 label3=
+tick 7: a1=1 a2=1 a3=1 label3=
+gotoAndStop(3) on a clip next to a timeline TextField
+tick 8: a1=2 a2=3 a3=1 label3=
+tick 9: a1=3 a2=3 a3=1 label3=
+change the text of an idle TextField
+tick 10: a1=1 a2=3 a3=1 label3=changed
+addChild of a playing clip next to two TextFields
+tick 11: a1=2 a2=3 a3=1 label3=changed extra=1
+tick 12: a1=3 a2=3 a3=1 label3=changed extra=2
+extra frame script on frame 2 ran
+tick 13: a1=1 a2=3 a3=1 label3=changed extra=3
+tick 14: a1=2 a2=3 a3=1 label3=changed extra=1
+stop() the extra clip and remove the dynamic TextField
+tick 15: a1=3 a2=3 a3=1 label3=changed extra=1
+tick 16: a1=1 a2=3 a3=1 label3=changed extra=1
+play() a clip whose subtree only holds a TextField now
+tick 17: a1=2 a2=3 a3=2 label3=changed extra=1
+tick 18: a1=3 a2=3 a3=3 label3=changed extra=1
+tick 19: a1=1 a2=3 a3=1 label3=changed extra=1
+addFrameScript on the current frame of mid2
+mid2 frame script on frame 1 ran
+tick 20: a1=2 a2=3 a3=2 label3=changed extra=1
+tick 21: a1=3 a2=3 a3=3 label3=changed extra=1
