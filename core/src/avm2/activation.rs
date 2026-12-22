@@ -692,6 +692,11 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                 Op::GetDescendants { multiname } => self.op_get_descendants(*multiname),
                 Op::GetSlot { index } => self.op_get_slot(*index),
                 Op::GetLocalSlot { local, slot } => self.op_get_local_slot(*local, *slot as usize),
+                Op::GetLocalSlotSlot {
+                    local,
+                    first,
+                    second,
+                } => self.op_get_local_slot_slot(*local, *first as usize, *second as usize),
                 Op::SetSlot { index } => self.op_set_slot(*index),
                 Op::SetSlotCoerceI { index } => self.op_set_slot_coerce_i(*index),
                 Op::SetSlotNoCoerce { index } => self.op_set_slot_no_coerce(*index),
@@ -1659,15 +1664,18 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         Ok(())
     }
 
-    fn op_get_slot(&mut self, index: usize) -> Result<(), Error<'gc>> {
-        let stack_top = self.stack.stack_top();
-
-        let object = stack_top
-            .get()
+    #[inline]
+    fn read_slot(&mut self, receiver: Value<'gc>, index: usize) -> Result<Value<'gc>, Error<'gc>> {
+        let object = receiver
             .null_check(self, None)?
             .as_object()
             .expect("Cannot get_slot on primitive");
-        let value = object.get_slot(index);
+        Ok(object.get_slot(index))
+    }
+
+    fn op_get_slot(&mut self, index: usize) -> Result<(), Error<'gc>> {
+        let stack_top = self.stack.stack_top();
+        let value = self.read_slot(stack_top.get(), index)?;
 
         // We use `stack_top` instead of `pop_stack` and `push_stack` here
         // because it allows us to skip the extra bounds checks and stack pointer
@@ -1679,13 +1687,22 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     }
 
     fn op_get_local_slot(&mut self, local: u32, slot: usize) -> Result<(), Error<'gc>> {
-        let object = self
-            .local_register(local)
-            .null_check(self, None)?
-            .as_object()
-            .expect("Cannot get_slot on primitive");
-        self.push_stack(object.get_slot(slot));
+        let receiver = self.local_register(local);
+        let value = self.read_slot(receiver, slot)?;
+        self.push_stack(value);
+        Ok(())
+    }
 
+    fn op_get_local_slot_slot(
+        &mut self,
+        local: u32,
+        first: usize,
+        second: usize,
+    ) -> Result<(), Error<'gc>> {
+        let receiver = self.local_register(local);
+        let nested = self.read_slot(receiver, first)?;
+        let value = self.read_slot(nested, second)?;
+        self.push_stack(value);
         Ok(())
     }
 

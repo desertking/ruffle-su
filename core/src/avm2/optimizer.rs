@@ -59,7 +59,7 @@ pub fn optimize<'gc>(
 
     peephole::postprocess_peephole(code_slice, &jump_targets);
 
-    peephole::fuse_peephole(code_slice, &jump_targets);
+    peephole::fuse_peephole(code_slice, &jump_targets, method_exceptions.is_empty());
 
     dce::eliminate_dead_code(code_slice, &jump_targets);
 
