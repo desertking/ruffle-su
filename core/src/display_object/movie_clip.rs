@@ -402,6 +402,7 @@ impl<'gc> MovieClip<'gc> {
         write.tag_stream_pos.set(0);
         write.flags.set(MovieClipFlags::PLAYING);
         write.current_frame.set(0);
+        write.timeline_changed();
         write.audio_stream.take();
     }
 
@@ -848,6 +849,7 @@ impl<'gc> MovieClip<'gc> {
 
     pub fn set_has_pending_script(self, value: bool) {
         self.0.has_pending_script.set(value);
+        self.0.timeline_changed();
     }
 
     pub fn last_queued_script_frame(self) -> Option<FrameNumber> {
@@ -1175,11 +1177,13 @@ impl<'gc> MovieClip<'gc> {
             .preload_progress
             .cur_preload_frame
             .set(cur_preload_frame);
+        self.0.timeline_changed();
     }
 
     /// This sets the current frame of this MovieClip to a given number.
     pub fn set_current_frame(self, current_frame: FrameNumber) {
         self.0.current_frame.set(current_frame);
+        self.0.timeline_changed();
     }
 
     /// The amount of frames loaded in this movieclip.
@@ -1705,6 +1709,7 @@ impl<'gc> MovieClip<'gc> {
             // otherwise AS3 can observe byproducts of the rewinding process.
             self.0.tag_stream_pos.set(0);
             self.0.current_frame.set(0);
+            self.0.timeline_changed();
 
             true
         } else {
@@ -1833,6 +1838,7 @@ impl<'gc> MovieClip<'gc> {
                     tag_type: QueuedTagAction::Place(params.version),
                     tag_start: params.tag_start,
                 };
+                self.0.timeline_changed();
                 let mut queued_tags = self.0.queued_tags.borrow_mut();
                 let bucket = queued_tags
                     .entry(params.place_object.depth as Depth)
@@ -1909,6 +1915,7 @@ impl<'gc> MovieClip<'gc> {
             );
         } else {
             self.0.current_frame.set(clamped_frame);
+            self.0.timeline_changed();
         }
 
         // Finally, run frames for children that are placed on this frame.
@@ -2168,6 +2175,7 @@ impl<'gc> MovieClip<'gc> {
         callable: Option<Avm2Object<'gc>>,
         context: &mut UpdateContext<'gc>,
     ) {
+        self.0.timeline_changed();
         let current_frame = self.current_frame();
 
         let write = unlock!(Gc::write(context.gc(), self.0), MovieClipData, cell);
@@ -2226,6 +2234,7 @@ impl<'gc> MovieClip<'gc> {
             // We also have to reset the frame number as this emits AS3 events.
             let to_frame = self.current_frame();
             self.0.current_frame.set(from_frame);
+            self.0.timeline_changed();
 
             let child = self.child_by_depth(depth);
             if let Some(child) = child {
@@ -2239,6 +2248,7 @@ impl<'gc> MovieClip<'gc> {
             }
 
             self.0.current_frame.set(to_frame);
+            self.0.timeline_changed();
         }
         Ok(())
     }
@@ -2534,6 +2544,34 @@ impl<'gc> MovieClip<'gc> {
         }
     }
 
+    fn is_timeline_idle(self) -> bool {
+        if !self.movie().is_action_script_3()
+            || self.0.object2.get().is_none()
+            || !self.0.initialized()
+            || self.0.flags.get().intersects(
+                MovieClipFlags::PLAYING
+                    | MovieClipFlags::LOOP_QUEUED
+                    | MovieClipFlags::RUNNING_CONSTRUCT_FRAME
+                    | MovieClipFlags::EXECUTING_AVM2_FRAME_SCRIPT,
+            )
+            || self.base().should_skip_next_enter_frame()
+            || self.has_pending_script()
+            || self.frames_loaded() < 1
+            || self.has_frame_script(self.0.current_frame.get())
+            || !self.0.queued_tags.borrow().is_empty()
+        {
+            return false;
+        }
+        self.iter_render_list().all(|child| match child {
+            DisplayObject::MovieClip(_) => child.base().timeline_idle(),
+            DisplayObject::Graphic(_)
+            | DisplayObject::MorphShape(_)
+            | DisplayObject::Text(_)
+            | DisplayObject::Bitmap(_) => child.object2().is_some(),
+            _ => false,
+        })
+    }
+
     fn check_has_pending_script(self) {
         let has_pending_script = self.has_frame_script(self.0.current_frame.get());
         self.set_has_pending_script(has_pending_script);
@@ -2569,6 +2607,9 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
 
                 // FIXME - does this propagate through non-movie-clip children (Loader/Button)?
                 child.base().set_skip_next_enter_frame(true);
+            }
+            if !skip_frame && child.base().timeline_idle() {
+                continue;
             }
             child.enter_frame(context);
         }
@@ -2636,6 +2677,9 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
                     .0
                     .contains_flag(MovieClipFlags::RUNNING_CONSTRUCT_FRAME);
                 for child in self.iter_render_list() {
+                    if child.base().timeline_idle() {
+                        continue;
+                    }
                     // Under some conditions, we won't run `construct_frame` on
                     // a not-yet-constructed child
                     if child.object2().is_none() {
@@ -2673,7 +2717,14 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
         self.run_local_frame_scripts(context);
 
         for child in self.iter_render_list() {
+            if child.base().timeline_idle() {
+                continue;
+            }
             child.run_frame_scripts(context);
+        }
+
+        if self.is_timeline_idle() {
+            self.base().set_timeline_idle(true);
         }
     }
 
@@ -2789,6 +2840,7 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
     fn set_object2(self, context: &mut UpdateContext<'gc>, to: Avm2StageObject<'gc>) {
         let write = Gc::write(context.gc(), self.0);
         unlock!(write, MovieClipData, object2).set(Some(to));
+        self.0.timeline_changed();
         if self.parent().is_none() {
             context.orphan_manager.add_orphan_obj(self.into());
         }
@@ -2889,6 +2941,7 @@ impl<'gc> TDisplayObjectContainer<'gc> for MovieClip<'gc> {
     }
 
     fn raw_container_mut(&self, mc: &Mutation<'gc>) -> RefMut<'_, ChildContainer<'gc>> {
+        self.0.timeline_changed();
         let write = unlock!(Gc::write(mc, self.0), MovieClipData, cell);
         RefMut::map(write.borrow_mut(), |r| &mut r.container)
     }
@@ -3352,6 +3405,11 @@ impl<'gc> MovieClipData<'gc> {
         let mut flags = self.flags.get();
         flags.set(flag, value);
         self.flags.set(flags);
+        self.timeline_changed();
+    }
+
+    fn timeline_changed(&self) {
+        self.base.base.clear_timeline_idle();
     }
 
     fn contains_flag(&self, flag: MovieClipFlags) -> bool {
@@ -3365,11 +3423,13 @@ impl<'gc> MovieClipData<'gc> {
     fn increment_current_frame(&self) {
         let frame = self.current_frame.get();
         self.current_frame.set(frame + 1);
+        self.timeline_changed();
     }
 
     fn decrement_current_frame(&self) {
         let frame = self.current_frame.get();
         self.current_frame.set(frame - 1);
+        self.timeline_changed();
     }
 
     fn header_frames(&self) -> FrameNumber {
@@ -4433,6 +4493,7 @@ impl<'gc, 'a> MovieClip<'gc> {
             tag_type: QueuedTagAction::Place(version),
             tag_start,
         };
+        self.0.timeline_changed();
         let mut queued_tags = self.0.queued_tags.borrow_mut();
         let bucket = queued_tags
             .entry(place_object.depth as Depth)
@@ -4513,6 +4574,7 @@ impl<'gc, 'a> MovieClip<'gc> {
             tag_type: QueuedTagAction::Remove(version),
             tag_start,
         };
+        self.0.timeline_changed();
         let mut queued_tags = self.0.queued_tags.borrow_mut();
         let bucket = queued_tags
             .entry(remove_object.depth as Depth)
