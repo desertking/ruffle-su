@@ -123,26 +123,18 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
 
     /// Replaces every blend with a RenderBitmap, with the subcommands rendered out to a temporary texture
     /// Every complex blend will be its own item, but every other draw will be chunked together
-    fn chunk_blends(&mut self, commands: CommandList) -> Vec<Chunk> {
-        commands.execute(self);
+    fn chunk_blends(mut self, commands: CommandList) -> Vec<Chunk> {
+        commands.execute(&mut self);
 
-        let current = mem::take(&mut self.current);
-        let mut result = mem::take(&mut self.result);
-        let needs_stencil = mem::take(&mut self.needs_stencil);
-        let chunk_buffer_builder = mem::replace(
-            &mut self.chunk_buffer_builder,
-            ChunkBufferBuilder::new(self.chunk_buffers, &self.descriptors.limits),
-        );
-
-        if !current.is_empty() {
-            result.push(Chunk::Draw {
-                chunk: current,
-                needs_stencil,
-                chunk_buffer_builder,
+        if !self.current.is_empty() {
+            self.result.push(Chunk::Draw {
+                chunk: self.current,
+                needs_stencil: self.needs_stencil,
+                chunk_buffer_builder: self.chunk_buffer_builder,
             });
         }
 
-        result
+        self.result
     }
 
     fn push_command(&mut self, command: DrawCommand) {
