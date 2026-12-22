@@ -1,0 +1,14 @@
+Swf(
+    version: 10,
+    frame_rate: 24,
+    tags: [
+        FileAttributes(action_script_3: true),
+        DefineSprite(id: 1, tags: [ShowFrame, End]),
+        DoAbc(Asc(file: "Test.as", scripts: ["Child.as"])),
+        SymbolClass([(character: 1, name: "Child"), (character: 0, name: "Test")]),
+        PlaceObject2(depth: 1, character: 1, name: "first"),
+        PlaceObject2(depth: 2, character: 1, name: "second"),
+        ShowFrame,
+        End,
+    ],
+)
