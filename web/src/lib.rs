@@ -381,6 +381,15 @@ impl RuffleHandle {
             .unwrap_or(JsValue::NULL)
     }
 
+    pub fn perf_counters(&self) -> Vec<f64> {
+        let counters = ruffle_render::perf_counters::snapshot();
+        vec![
+            counters.readbacks as f64,
+            counters.readback_micros as f64 / 1000.0,
+            counters.cpu_draws as f64,
+        ]
+    }
+
     pub fn renderer_name(&self) -> JsValue {
         self.with_core(|core| JsValue::from_str(core.renderer().name()))
             .unwrap_or(JsValue::NULL)
