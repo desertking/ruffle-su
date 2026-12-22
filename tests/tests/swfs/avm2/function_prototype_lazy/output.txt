@@ -1,0 +1,25 @@
+object
+true
+true
+true
+false
+0
+true 5 true
+true
+false
+true
+true
+true
+true
+true
+set
+true
+undefined
+true
+true
+true
+true
+false
+false
+true
+true
