@@ -2713,8 +2713,8 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
         }
 
         let needs_bounds = self.scroll_rect().is_some() || self.masker().is_some();
-        if !needs_bounds || self.world_bounds(BoundsMode::Engine).contains(point) {
-            let Some(local_matrix) = self.global_to_local_matrix() else {
+        if !needs_bounds || self.hit_test_world_bounds().contains(point) {
+            let Some(local_matrix) = self.hit_test_global_to_local_matrix() else {
                 return false;
             };
             if let Some(masker) = self.masker()

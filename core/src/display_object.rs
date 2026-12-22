@@ -25,6 +25,7 @@ use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::fmt::Debug;
 use std::hash::Hash;
 use std::num::NonZero;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use swf::{CharacterId, Color, ColorTransform, Fixed8, Fixed16, Point, Rectangle, Twips};
 
 mod avm1_button;
@@ -253,6 +254,22 @@ pub enum RenderMask<'gc> {
     Alpha(DisplayObject<'gc>),
 }
 
+static TRANSFORM_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn bump_transform_epoch() {
+    TRANSFORM_EPOCH.fetch_add(1, AtomicOrdering::Relaxed);
+}
+
+#[derive(Default, Collect)]
+#[collect(require_static)]
+struct GlobalMatrixCache(Cell<Option<(u64, Matrix)>>);
+
+impl Clone for GlobalMatrixCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
 #[derive(Clone, Collect)]
 #[collect(no_drop)]
 // Ensure this always has the same alignment as its subclasses (needed for `Gc` casts).
@@ -269,6 +286,7 @@ pub struct DisplayObjectBase<'gc> {
     // The transform of this display object.
     // (Split into several fields for easier access)
     matrix: Cell<Matrix>,
+    global_matrix: GlobalMatrixCache,
     color_transform: Cell<ColorTransform>,
     perspective_projection: Cell<Option<PerspectiveProjection>>,
     tz: Cell<f64>,
@@ -346,6 +364,7 @@ impl Default for DisplayObjectBase<'_> {
             name: Lock::new(None),
             clip_depth: Default::default(),
             matrix: Default::default(),
+            global_matrix: Default::default(),
             color_transform: Default::default(),
             perspective_projection: Default::default(),
             tz: Cell::new(0.0),
@@ -419,6 +438,7 @@ impl<'gc> DisplayObjectBase<'gc> {
 
     pub fn set_matrix(&self, matrix: Matrix) {
         self.matrix.set(matrix);
+        bump_transform_epoch();
         self.set_scale_rotation_cached(false);
     }
 
@@ -451,6 +471,7 @@ impl<'gc> DisplayObjectBase<'gc> {
         let changed = matrix.tx != x;
         matrix.tx = x;
         self.matrix.set(matrix);
+        bump_transform_epoch();
         self.set_transformed_by_script(true);
         changed
     }
@@ -464,6 +485,7 @@ impl<'gc> DisplayObjectBase<'gc> {
         let changed = matrix.ty != y;
         matrix.ty = y;
         self.matrix.set(matrix);
+        bump_transform_epoch();
         self.set_transformed_by_script(true);
         changed
     }
@@ -552,6 +574,7 @@ impl<'gc> DisplayObjectBase<'gc> {
         matrix.c = (scale_y * -sin_y) as f32;
         matrix.d = (scale_y * cos_y) as f32;
         self.matrix.set(matrix);
+        bump_transform_epoch();
 
         changed
     }
@@ -630,6 +653,7 @@ impl<'gc> DisplayObjectBase<'gc> {
         matrix.c = fixed16_mul_round(sin_y, scale_y).wrapping_neg().to_f32();
         matrix.d = fixed16_mul_round(cos_y, scale_y).to_f32();
         self.matrix.set(matrix);
+        bump_transform_epoch();
     }
 
     fn name(&self) -> Option<AvmString<'gc>> {
@@ -684,7 +708,8 @@ impl<'gc> DisplayObjectBase<'gc> {
     /// You should almost always use `DisplayObject.set_parent` instead, which
     /// properly handles 'orphan' movie clips
     fn set_parent_ignoring_orphan_list(this: &Write<Self>, parent: Option<DisplayObject<'gc>>) {
-        unlock!(this, Self, parent).set(parent)
+        unlock!(this, Self, parent).set(parent);
+        bump_transform_epoch();
     }
 
     fn avm1_removed(&self) -> bool {
@@ -1539,6 +1564,45 @@ pub trait TDisplayObject<'gc>:
             node = display_object.parent();
         }
         matrix
+    }
+
+    #[no_dynamic]
+    fn hit_test_matrix_without_own_scroll_rect(self) -> Matrix {
+        let epoch = TRANSFORM_EPOCH.load(AtomicOrdering::Relaxed);
+        if let Some((cached_epoch, matrix)) = self.base().global_matrix.0.get()
+            && cached_epoch == epoch
+        {
+            return matrix;
+        }
+        let matrix = match self.parent() {
+            Some(parent) if parent.as_stage().is_none() => {
+                let mut parent_matrix = parent.hit_test_matrix_without_own_scroll_rect();
+                if let Some(rect) = parent.scroll_rect() {
+                    parent_matrix *= Matrix::translate(-rect.x_min, -rect.y_min);
+                }
+                parent_matrix * self.base().matrix()
+            }
+            _ => self.base().matrix(),
+        };
+        self.base().global_matrix.0.set(Some((epoch, matrix)));
+        matrix
+    }
+
+    #[no_dynamic]
+    fn hit_test_world_bounds(self) -> Rectangle<Twips> {
+        self.bounds_with_transform(
+            &self.hit_test_matrix_without_own_scroll_rect(),
+            BoundsMode::Engine,
+        )
+    }
+
+    #[no_dynamic]
+    fn hit_test_global_to_local_matrix(self) -> Option<Matrix> {
+        let mut matrix = Matrix::IDENTITY;
+        if let Some(rect) = self.scroll_rect() {
+            matrix = Matrix::translate(-rect.x_min, -rect.y_min) * matrix;
+        }
+        (self.hit_test_matrix_without_own_scroll_rect() * matrix).inverse()
     }
 
     /// Returns the matrix for transforming from this object's local space to global stage space.
@@ -2509,8 +2573,10 @@ pub trait TDisplayObject<'gc>:
     fn pre_render(self, _context: &mut RenderContext<'_, 'gc>) {
         let this = self.base();
         this.clear_invalidate_flag();
-        this.scroll_rect
-            .set(this.has_scroll_rect().then(|| this.next_scroll_rect.get()));
+        let scroll_rect = this.has_scroll_rect().then(|| this.next_scroll_rect.get());
+        if this.scroll_rect.replace(scroll_rect) != scroll_rect {
+            bump_transform_epoch();
+        }
     }
 
     fn render_self(self, _context: &mut RenderContext<'_, 'gc>) {}
