@@ -177,10 +177,6 @@ impl<'encoder> CommandRenderer<'encoder> {
         render_pass: &mut wgpu::RenderPass<'encoder>,
         command: &'encoder DrawCommand,
     ) {
-        if self.needs_stencil {
-            self.mask_state.apply_stencil_reference(render_pass);
-        }
-
         match command {
             DrawCommand::RenderTexture {
                 _texture,
@@ -197,7 +193,10 @@ impl<'encoder> CommandRenderer<'encoder> {
             ),
             DrawCommand::DrawColor { draw_offsets } => self.draw_color(render_pass, draw_offsets),
             DrawCommand::DrawLine { draw_offsets } => self.draw_lines(render_pass, draw_offsets),
-            DrawCommand::SetMask(mask_state) => self.set_mask_state(*mask_state),
+            DrawCommand::SetMask(mask_state) => {
+                *self.mask_state = *mask_state;
+                mask_state.apply_stencil_reference(render_pass);
+            }
             DrawCommand::RenderAlphaMask {
                 maskee,
                 mask,
@@ -360,9 +359,5 @@ impl<'encoder> CommandRenderer<'encoder> {
         );
 
         self.draw(render_pass, draw_offsets);
-    }
-
-    pub fn set_mask_state(&mut self, mask_state: MaskState) {
-        *self.mask_state = mask_state;
     }
 }
