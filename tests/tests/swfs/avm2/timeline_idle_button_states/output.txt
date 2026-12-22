@@ -1,0 +1,26 @@
+tick 1: up=1 over=1 down=1 hit=1
+tick 2: up=1 over=1 down=1 hit=1
+tick 3: up=1 over=1 down=1 hit=1
+tick 4: up=1 over=1 down=1 hit=1
+play() on the current state
+tick 5: up=2 over=1 down=1 hit=1
+tick 6: up=3 over=1 down=1 hit=1
+tick 7: up=1 over=1 down=1 hit=1
+stop() the current state, play() a hidden state
+tick 8: up=1 over=3 down=1 hit=1
+tick 9: up=1 over=2 down=1 hit=1
+tick 10: up=1 over=1 down=1 hit=1
+gotoAndStop(3) on another hidden state
+tick 11: up=1 over=1 down=3 hit=1
+tick 12: up=1 over=1 down=3 hit=1
+addFrameScript on the current frame of the hit state
+hit frame script on frame 1 ran
+tick 13: up=1 over=1 down=3 hit=1
+tick 14: up=1 over=1 down=3 hit=1
+replace the over state with a playing clip
+tick 15: up=1 over=2 down=3 hit=1
+tick 16: up=1 over=1 down=3 hit=1
+tick 17: up=1 over=3 down=3 hit=1
+gotoAndPlay(2) on the up state
+tick 18: up=3 over=2 down=3 hit=1
+tick 19: up=1 over=1 down=3 hit=1
