@@ -2658,6 +2658,16 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
                         if child.manual_frame_construct() {
                             continue;
                         }
+                    } else if matches!(
+                        child,
+                        DisplayObject::Graphic(_)
+                            | DisplayObject::MorphShape(_)
+                            | DisplayObject::Text(_)
+                            | DisplayObject::EditText(_)
+                            | DisplayObject::Bitmap(_)
+                            | DisplayObject::Video(_)
+                    ) {
+                        continue;
                     }
 
                     child.construct_frame(context);
