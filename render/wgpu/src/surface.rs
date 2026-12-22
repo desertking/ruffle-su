@@ -179,6 +179,9 @@ impl Surface {
                     );
                     render_pass.set_bind_group(0, target.globals().bind_group(), &[]);
                     render_pass.set_bind_group(1, &chunk_buffers.bind_group, &[]);
+                    if needs_stencil {
+                        mask_state.apply_stencil_reference(&mut render_pass);
+                    }
                     let mut renderer = CommandRenderer::new(
                         &self.pipelines,
                         chunk_buffers,
