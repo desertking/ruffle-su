@@ -75,6 +75,7 @@ impl<'gc> Text<'gc> {
     fn set_shared(&self, context: &mut UpdateContext<'gc>, to: Gc<'gc, TextShared<'gc>>) {
         let mc = context.gc();
         unlock!(Gc::write(mc, self.0), TextData, shared).set(to);
+        self.base().invalidate_parent_bounds();
     }
 
     pub fn set_render_settings(self, settings: TextRenderSettings) {
@@ -123,6 +124,7 @@ impl<'gc> TDisplayObject<'gc> for Text<'gc> {
     }
 
     fn replace_with(self, context: &mut UpdateContext<'gc>, id: CharacterId) {
+        self.base().invalidate_parent_bounds();
         if let Some(new_text) = context
             .library
             .library_for_movie_mut(self.movie())
