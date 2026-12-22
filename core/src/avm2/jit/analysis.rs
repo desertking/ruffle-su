@@ -321,9 +321,11 @@ pub(super) fn analyze<'gc>(
                 num_args,
                 push_return_value,
             } => {
+                let mut arg_tys = Vec::new();
                 for _ in 0..*num_args {
                     let t = pop!();
                     need!(t.kind().is_some(), "arg type");
+                    arg_tys.push(t);
                 }
                 let r = pop!();
                 let Ty::Obj(class) = r else {
