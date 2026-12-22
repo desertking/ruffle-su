@@ -276,6 +276,11 @@ impl ByteArrayStorage {
         }
     }
 
+    pub fn replace_bytes(&mut self, bytes: Vec<u8>) {
+        self.bytes = bytes;
+        self.position.set(0);
+    }
+
     #[inline]
     pub fn clear(&mut self) {
         self.bytes.clear();
