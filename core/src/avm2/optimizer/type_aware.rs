@@ -835,7 +835,7 @@ fn abstract_interpret_ops<'gc>(
         }
 
         match op.get() {
-            Op::GetLocalSlot { .. } => {
+            Op::GetLocalSlot { .. } | Op::GetLocalSlotSlot { .. } => {
                 stack.push_any(activation)?;
             }
             Op::CoerceA => {

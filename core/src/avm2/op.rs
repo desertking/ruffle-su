@@ -184,6 +184,11 @@ pub enum Op<'gc> {
         local: u32,
         slot: u32,
     },
+    GetLocalSlotSlot {
+        local: u32,
+        first: u32,
+        second: u32,
+    },
     GetSuper {
         multiname: Gc<'gc, Multiname<'gc>>,
     },
