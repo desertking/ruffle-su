@@ -2570,6 +2570,7 @@ impl<'gc> MovieClip<'gc> {
             DisplayObject::Graphic(_)
             | DisplayObject::MorphShape(_)
             | DisplayObject::Text(_)
+            | DisplayObject::EditText(_)
             | DisplayObject::Bitmap(_) => child.object2().is_some(),
             _ => false,
         })
