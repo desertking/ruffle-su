@@ -64,7 +64,7 @@ thread_local! {
     static CURRENT_CONTEXT: RefCell<Option<*mut UpdateContext<'static>>> = const { RefCell::new(None) };
 }
 
-type AnimationHandler = Closure<dyn FnMut(f64)>;
+type AnimationHandler = Closure<dyn Fn(f64)>;
 
 struct JsCallback<E> {
     target: EventTarget,
@@ -344,6 +344,9 @@ impl RuffleHandle {
                 return;
             }
             instance.background_tick_mode = false;
+            if let Some(id) = instance.animation_handler_id.take() {
+                let _ = instance.window.cancel_animation_frame(id.into());
+            }
             if let Some(handler) = &instance.animation_handler {
                 let id = instance
                     .window
@@ -1219,6 +1222,9 @@ impl RuffleHandle {
 
             // Request next animation frame (skipped in background tick mode).
             if !instance.background_tick_mode {
+                if let Some(id) = instance.animation_handler_id.take() {
+                    let _ = instance.window.cancel_animation_frame(id.into());
+                }
                 if let Some(handler) = &instance.animation_handler {
                     let id = instance
                         .window
