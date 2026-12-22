@@ -58,6 +58,12 @@ fn helper_imports() -> Option<Object> {
         }
         Reflect::set(&helpers, &JsValue::from_str(name), &f).ok()?;
     }
+    Reflect::set(
+        &helpers,
+        &JsValue::from_str(ruffle_core::JIT_MEMORY_IMPORT),
+        &wasm_bindgen::memory(),
+    )
+    .ok()?;
     let imports = Object::new();
     Reflect::set(
         &imports,
@@ -75,6 +81,10 @@ pub struct WebJit {
 }
 
 impl ruffle_core::JitBackend for WebJit {
+    fn shares_memory(&self) -> bool {
+        true
+    }
+
     fn instantiate(&self, wasm: &[u8]) -> Option<u32> {
         let bytes = Uint8Array::from(wasm);
         let module = match WebAssembly::Module::new(&bytes.into()) {
@@ -135,12 +145,26 @@ impl ruffle_core::JitBackend for WebJit {
     }
 }
 
+fn new_backend() -> Box<dyn ruffle_core::JitBackend> {
+    Box::new(WebJit::default())
+}
+
 pub fn install_if_enabled() {
-    let enabled = Reflect::get(&js_sys::global(), &JsValue::from_str("RUFFLE_JIT"))
+    let global = js_sys::global();
+    let enabled = Reflect::get(&global, &JsValue::from_str("RUFFLE_JIT"))
         .map(|v| v.is_truthy())
         .unwrap_or(false);
-    if enabled {
-        ruffle_core::set_jit_backend(Some(Box::new(WebJit::default())));
-        tracing::info!("jit: enabled");
+    if !enabled {
+        return;
     }
+    let threshold = Reflect::get(&global, &JsValue::from_str("RUFFLE_JIT_THRESHOLD"))
+        .ok()
+        .and_then(|v| v.as_f64());
+    match threshold {
+        Some(threshold) => {
+            ruffle_core::set_jit_backend_factory(new_backend, threshold as u16, 1_000_000)
+        }
+        None => ruffle_core::set_jit_backend(Some(new_backend())),
+    }
+    tracing::info!("jit: enabled");
 }

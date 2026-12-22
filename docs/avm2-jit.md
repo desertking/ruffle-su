@@ -69,6 +69,8 @@ locals, and a strict fallback to the interpreter.
 
 * Web: set `window.RUFFLE_JIT = true` before `ruffle.js` is loaded. Without it
   no backend is installed and `try_exec` returns immediately.
+  `window.RUFFLE_JIT_THRESHOLD = 0` additionally compiles every method on its
+  first call; it is meant for differential testing in a browser.
 * Desktop: there is no backend; the JIT is never active.
 * Tests: the conformance test runner has a `jit` feature that installs a
   [wasmi](https://github.com/wasmi-labs/wasmi) backend. With

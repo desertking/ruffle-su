@@ -17,9 +17,10 @@ mod avm1;
 mod avm2;
 pub use avm2::jit::{
     ENTRY_EXPORT as JIT_ENTRY_EXPORT, HELPERS as JIT_HELPERS, IMPORT_MODULE as JIT_IMPORT_MODULE,
-    JitBackend, helper_call_method, helper_call_native, helper_deopt_begin, helper_deopt_value,
-    helper_get_number, helper_get_object, helper_push_arg, helper_set_slot, helper_status,
-    jit_deopts, jit_stats, set_jit_backend, set_jit_backend_factory,
+    JitBackend, MEMORY_IMPORT as JIT_MEMORY_IMPORT, helper_call_method, helper_call_native,
+    helper_deopt_begin, helper_deopt_value, helper_get_number, helper_get_object, helper_push_arg,
+    helper_set_slot, helper_status, jit_deopts, jit_stats, set_jit_backend,
+    set_jit_backend_factory,
 };
 mod avm_rng;
 mod binary_data;
