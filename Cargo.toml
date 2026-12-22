@@ -229,3 +229,16 @@ codegen-units = 64
 # built along with the tests and all of their dependencies would get a full
 # second build.
 panic = "unwind"
+
+[patch.crates-io]
+wgpu = { git = "https://github.com/desertking/wgpu", branch = "wgpu-su" }
+wgpu-core = { git = "https://github.com/desertking/wgpu", branch = "wgpu-su" }
+wgpu-hal = { git = "https://github.com/desertking/wgpu", branch = "wgpu-su" }
+wgpu-types = { git = "https://github.com/desertking/wgpu", branch = "wgpu-su" }
+naga = { git = "https://github.com/desertking/wgpu", branch = "wgpu-su" }
+naga-types = { git = "https://github.com/desertking/wgpu", branch = "wgpu-su" }
+wgpu-naga-bridge = { git = "https://github.com/desertking/wgpu", branch = "wgpu-su" }
+wgpu-core-deps-apple = { git = "https://github.com/desertking/wgpu", branch = "wgpu-su" }
+wgpu-core-deps-emscripten = { git = "https://github.com/desertking/wgpu", branch = "wgpu-su" }
+wgpu-core-deps-wasm = { git = "https://github.com/desertking/wgpu", branch = "wgpu-su" }
+wgpu-core-deps-windows-linux-android = { git = "https://github.com/desertking/wgpu", branch = "wgpu-su" }
