@@ -614,6 +614,14 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     }
 
     pub fn run_actions(&mut self, method: Method<'gc>) -> Result<Value<'gc>, Error<'gc>> {
+        self.run_actions_from(method, 0)
+    }
+
+    pub fn run_actions_from(
+        &mut self,
+        method: Method<'gc>,
+        start_ip: usize,
+    ) -> Result<Value<'gc>, Error<'gc>> {
         // The method must be verified at this point
 
         let verified_info = method.get_verified_info();
@@ -621,7 +629,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
 
         self.timeout_check()?;
 
-        let mut ip = 0;
+        let mut ip = start_ip;
 
         loop {
             let op = &opcodes[ip];
