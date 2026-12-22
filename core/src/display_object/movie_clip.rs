@@ -398,6 +398,7 @@ impl<'gc> MovieClip<'gc> {
         write.base.base.set_is_root(is_root);
 
         unlock!(write, MovieClipData, cell).borrow_mut().container = ChildContainer::new(&movie);
+        write.base.base.invalidate_bounds();
 
         unlock!(write, MovieClipData, shared).set(Gc::new(
             context.gc(),
@@ -2404,6 +2405,7 @@ impl<'gc> MovieClip<'gc> {
     pub fn drawing_mut(&self) -> RefMut<'_, Drawing> {
         // We're about to change graphics, so invalidate on the next frame
         self.invalidate_cached_bitmap();
+        self.base().invalidate_bounds();
         self.0.drawing.get_or_init(Default::default).borrow_mut()
     }
 
@@ -2478,6 +2480,7 @@ impl<'gc> MovieClip<'gc> {
     // after one frame if the target is a MovieClip? Test the behaviour and adapt the code
     // if necessary.
     pub fn avm1_unload_movie(self, context: &mut UpdateContext<'gc>) {
+        self.base().invalidate_bounds();
         // TODO: In Flash player, the MovieClip properties change to the unloaded state
         // one frame after the unloadMovie command has been read, even if the MovieClip
         // is not a root MovieClip (see the movieclip_library_state_values test).
@@ -2517,6 +2520,7 @@ impl<'gc> MovieClip<'gc> {
     /// This happens if a MovieClip has been unloaded. The state is then changed one
     /// frame after the command to unload the MovieClip has been read.
     fn transform_to_unloaded_state(self, context: &mut UpdateContext<'gc>) {
+        self.base().invalidate_bounds();
         let movie = if let Some(DisplayObject::MovieClip(parent_mc)) = self.parent() {
             let parent_movie = parent_mc.movie();
             let parent_version = parent_movie.version();
@@ -2975,6 +2979,7 @@ impl<'gc> TDisplayObjectContainer<'gc> for MovieClip<'gc> {
 
     fn raw_container_mut(&self, mc: &Mutation<'gc>) -> RefMut<'_, ChildContainer<'gc>> {
         self.0.timeline_changed();
+        self.base().invalidate_bounds();
         let write = unlock!(Gc::write(mc, self.0), MovieClipData, cell);
         RefMut::map(write.borrow_mut(), |r| &mut r.container)
     }

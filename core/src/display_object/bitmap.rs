@@ -256,6 +256,7 @@ impl<'gc> Bitmap<'gc> {
         // BitmapData has been disposed since it was originally set.
         self.0.width.set(bitmap_data.width());
         self.0.height.set(bitmap_data.height());
+        self.base().invalidate_parent_bounds();
         unlock!(
             Gc::write(context.gc(), self.0),
             BitmapGraphicData,
