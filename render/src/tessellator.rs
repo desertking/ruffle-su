@@ -317,6 +317,78 @@ pub struct Gradient {
     pub records: Vec<GradientRecord>,
 }
 
+pub const GRADIENT_LUT_SIZE: usize = 256;
+
+fn srgb_to_linear(color: f32) -> f32 {
+    if color <= 0.04045 {
+        color / 12.92
+    } else {
+        f32::powf((color + 0.055) / 1.055, 2.4)
+    }
+}
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+impl Gradient {
+    pub fn color_lut(&self) -> [u8; GRADIENT_LUT_SIZE * 4] {
+        let mut colors = [0; GRADIENT_LUT_SIZE * 4];
+        if self.records.is_empty() {
+            return colors;
+        }
+        let mut last = 0;
+        let mut next;
+
+        let convert = if self.interpolation == swf::GradientInterpolation::LinearRgb {
+            |c| srgb_to_linear(c / 255.0) * 255.0
+        } else {
+            |c| c
+        };
+
+        for t in 0..GRADIENT_LUT_SIZE {
+            if last + 1 < self.records.len() && t > self.records[last + 1].ratio as usize {
+                last += 1;
+            }
+            next = (last + 1).min(self.records.len() - 1);
+
+            assert!(last == next || last + 1 == next);
+
+            let last_record = &self.records[last];
+            let next_record = &self.records[next];
+
+            let a = if t <= last_record.ratio as usize || last_record.ratio == next_record.ratio {
+                0.0
+            } else if t > next_record.ratio as usize {
+                1.0
+            } else {
+                (t as f32 - last_record.ratio as f32)
+                    / (next_record.ratio as f32 - last_record.ratio as f32)
+            };
+
+            colors[t * 4] = lerp(
+                convert(last_record.color.r as f32),
+                convert(next_record.color.r as f32),
+                a,
+            ) as u8;
+            colors[(t * 4) + 1] = lerp(
+                convert(last_record.color.g as f32),
+                convert(next_record.color.g as f32),
+                a,
+            ) as u8;
+            colors[(t * 4) + 2] = lerp(
+                convert(last_record.color.b as f32),
+                convert(next_record.color.b as f32),
+                a,
+            ) as u8;
+            colors[(t * 4) + 3] =
+                lerp(last_record.color.a as f32, next_record.color.a as f32, a) as u8;
+        }
+
+        colors
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Vertex {
     pub x: f32,
