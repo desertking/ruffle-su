@@ -2,13 +2,13 @@ use crate::buffer_builder::BufferBuilder;
 use crate::buffer_pool::{BufferPool, TexturePool};
 use crate::context3d::WgpuContext3D;
 use crate::filters::FilterSource;
-use crate::mesh::{CommonGradient, Mesh, PendingDraw};
+use crate::mesh::{CommonGradient, Mesh, PendingDraw, as_mesh};
 use crate::pixel_bender::{ShaderMode, run_pixelbender_shader_impl};
 use crate::surface::buffers::ChunkBuffers;
 use crate::surface::{LayerRef, Surface};
 use crate::target::{MaybeOwnedBuffer, TextureTarget};
 use crate::target::{RenderTargetFrame, TextureBufferInfo};
-use crate::utils::{BufferDimensions, run_copy_pipeline};
+use crate::utils::{BufferDimensions, run_copy_pipeline, supported_sample_count};
 use crate::{
     Descriptors, Error, QueueSyncHandle, RenderTarget, SwapChainTarget, Texture, as_texture,
     format_list, get_backend_names,
@@ -21,7 +21,10 @@ use ruffle_render::backend::{RenderBackend, ShapeHandle, ViewportDimensions};
 use ruffle_render::bitmap::{
     Bitmap, BitmapFormat, BitmapHandle, BitmapSource, PixelRegion, RgbaBufRead, SyncHandle,
 };
-use ruffle_render::commands::CommandList;
+use ruffle_render::commands::{Command, CommandList};
+use ruffle_render::cpu_raster::{
+    self, CpuMesh, LARGE_CPU_RASTER_SAMPLES, MAX_CPU_MESH_VERTICES, SMALL_CPU_RASTER_SAMPLES,
+};
 use ruffle_render::error::Error as BitmapError;
 use ruffle_render::filters::Filter;
 use ruffle_render::pixel_bender::{PixelBenderShader, PixelBenderShaderHandle};
@@ -83,7 +86,10 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
     chunk_buffers: ChunkBuffers,
     active_frame: ActiveFrame,
     profiler: GpuProfiler,
+    cpu_raster_credit: u32,
 }
+
+const CPU_RASTER_CREDIT: u32 = 64;
 
 impl WgpuRenderBackend<SwapChainTarget> {
     #[cfg(target_family = "wasm")]
@@ -285,6 +291,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             chunk_buffers,
             active_frame,
             profiler,
+            cpu_raster_credit: 0,
         })
     }
 
@@ -298,6 +305,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
         let lyon_mesh =
             self.shape_tessellator
                 .tessellate_shape_with_scale(shape, bitmap_source, scale);
+        let cpu = CpuMesh::from_mesh(&lyon_mesh, MAX_CPU_MESH_VERTICES);
 
         let mut draws = Vec::with_capacity(lyon_mesh.draws.len());
         let mut uniform_buffer = BufferBuilder::new(
@@ -358,6 +366,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             draws,
             vertex_buffer,
             index_buffer,
+            cpu,
         }
     }
 
@@ -847,6 +856,43 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         Some(self.make_queue_sync_handle(target, None, handle, bounds))
     }
 
+    fn render_offscreen_cpu(
+        &mut self,
+        commands: &CommandList,
+        quality: StageQuality,
+        width: u32,
+        height: u32,
+        rgba: &mut [u8],
+    ) -> Option<PixelRegion> {
+        let mut shapes = Vec::with_capacity(commands.commands.len());
+        for command in &commands.commands {
+            match command {
+                Command::RenderShape { shape, transform } => {
+                    shapes.push((as_mesh(shape).cpu.as_ref()?, transform));
+                }
+                _ => return None,
+            }
+        }
+        let sample_count = supported_sample_count(
+            &self.descriptors.adapter,
+            quality.sample_count(),
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        let max_samples = if self.cpu_raster_credit > 0 {
+            LARGE_CPU_RASTER_SAMPLES
+        } else {
+            SMALL_CPU_RASTER_SAMPLES
+        };
+        let region =
+            cpu_raster::rasterize(rgba, width, height, sample_count, max_samples, &shapes)?;
+        if region.width() as u64 * region.height() as u64 * sample_count as u64
+            > SMALL_CPU_RASTER_SAMPLES
+        {
+            self.cpu_raster_credit -= 1;
+        }
+        Some(region)
+    }
+
     fn is_filter_supported(&self, filter: &Filter) -> bool {
         matches!(
             filter,
@@ -1176,6 +1222,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
     ) -> Result<(), ruffle_render::error::Error> {
         let handle = Box::<dyn Any>::downcast::<QueueSyncHandle>(handle).unwrap();
         handle.capture(with_rgba, &mut self.active_frame);
+        self.cpu_raster_credit = CPU_RASTER_CREDIT;
         Ok(())
     }
 }
