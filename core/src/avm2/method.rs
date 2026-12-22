@@ -150,6 +150,8 @@ struct MethodData<'gc> {
 
     #[collect(require_static)]
     starling: Cell<StarlingMethod>,
+    #[collect(require_static)]
+    jit: Cell<crate::avm2::jit::JitState>,
 }
 
 impl PartialEq for Method<'_> {
@@ -246,6 +248,7 @@ impl<'gc> Method<'gc> {
                 is_function,
                 is_unchecked: is_function && all_params_unchecked,
                 starling: Cell::default(),
+                jit: Cell::new(crate::avm2::jit::JitState::Counting(0)),
             },
         )))
     }
@@ -320,6 +323,21 @@ impl<'gc> Method<'gc> {
 
     pub fn resolved_return_type(self) -> Option<Class<'gc>> {
         self.0.resolved_info.get().unwrap().return_type
+    }
+
+    pub fn jit_state(self) -> crate::avm2::jit::JitState {
+        self.0.jit.get()
+    }
+
+    pub fn set_jit_state(self, state: crate::avm2::jit::JitState) {
+        self.0.jit.set(state);
+    }
+
+    pub fn try_verified_info(&self) -> Option<&VerifiedMethodInfo<'gc>> {
+        match &self.0.method_kind {
+            MethodKind::Bytecode { verified_info } => verified_info.get(),
+            _ => None,
+        }
     }
 
     pub fn get_verified_info(&self) -> &VerifiedMethodInfo<'gc> {

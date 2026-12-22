@@ -1,0 +1,290 @@
+mod analysis;
+mod codegen;
+mod wasm;
+
+pub use wasm::{ENTRY_EXPORT, HELPERS, IMPORT_MODULE};
+
+use crate::avm2::activation::Activation;
+use crate::avm2::class::Class;
+use crate::avm2::error::Error;
+use crate::avm2::function::FunctionArgs;
+use crate::avm2::method::Method;
+use crate::avm2::value::Value;
+use analysis::{RetKind, Ty, analyze};
+use std::cell::{Cell, RefCell};
+use swf::avm2::types::MethodFlags as AbcMethodFlags;
+
+pub trait JitBackend {
+    fn instantiate(&self, wasm: &[u8]) -> Option<u32>;
+    fn call(&self, handle: u32, args: &[f64]) -> Option<f64>;
+}
+
+thread_local! {
+    static BACKEND: RefCell<Option<Box<dyn JitBackend>>> = const { RefCell::new(None) };
+    static STATS: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+    static COMPILED: RefCell<Vec<CompiledInfo>> = const { RefCell::new(Vec::new()) };
+}
+
+#[derive(Clone)]
+struct CompiledInfo {
+    ret: RetKind,
+}
+
+pub fn set_jit_backend(backend: Option<Box<dyn JitBackend>>) {
+    BACKEND.with(|b| *b.borrow_mut() = backend);
+}
+
+type BackendFactory = fn() -> Box<dyn JitBackend>;
+
+static FACTORY: std::sync::OnceLock<(BackendFactory, u16, i32)> = std::sync::OnceLock::new();
+
+pub fn set_jit_backend_factory(factory: BackendFactory, threshold: u16, loop_budget: i32) {
+    let _ = FACTORY.set((factory, threshold, loop_budget));
+}
+
+fn threshold() -> u16 {
+    FACTORY.get().map(|f| f.1).unwrap_or(THRESHOLD)
+}
+
+pub(super) fn loop_budget() -> i32 {
+    FACTORY.get().map(|f| f.2).unwrap_or(LOOP_BUDGET)
+}
+
+fn has_backend() -> bool {
+    BACKEND.with(|b| {
+        let mut b = b.borrow_mut();
+        if b.is_none()
+            && let Some((factory, _, _)) = FACTORY.get()
+        {
+            *b = Some(factory());
+        }
+        b.is_some()
+    })
+}
+
+pub fn jit_stats() -> (u32, u32) {
+    STATS.with(|s| s.get())
+}
+
+pub enum JitOutcome<'gc> {
+    NotHandled,
+    Done(Value<'gc>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JitState {
+    Counting(u16),
+    Failed,
+    Compiled(u32),
+}
+
+const THRESHOLD: u16 = 32;
+const LOOP_BUDGET: i32 = 1_000_000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NumKind {
+    Number,
+    Int,
+    Uint,
+}
+
+fn num_kind<'gc>(
+    activation: &mut Activation<'_, 'gc>,
+    class: Option<Class<'gc>>,
+) -> Option<NumKind> {
+    let defs = activation.avm2().class_defs();
+    let class = class?;
+    if class == defs.number {
+        Some(NumKind::Number)
+    } else if class == defs.int {
+        Some(NumKind::Int)
+    } else if class == defs.uint {
+        Some(NumKind::Uint)
+    } else {
+        None
+    }
+}
+
+pub struct Invocation<'a, 'gc> {
+    pub method: Method<'gc>,
+    pub arguments: FunctionArgs<'a, 'gc>,
+}
+
+pub fn try_exec<'gc>(
+    invocation: Invocation<'_, 'gc>,
+    activation: &mut Activation<'_, 'gc>,
+) -> Result<JitOutcome<'gc>, Error<'gc>> {
+    let Invocation { method, arguments } = invocation;
+    let handle = match method.jit_state() {
+        JitState::Failed => return Ok(JitOutcome::NotHandled),
+        JitState::Counting(n) => {
+            if n < threshold() {
+                method.set_jit_state(JitState::Counting(n + 1));
+                return Ok(JitOutcome::NotHandled);
+            }
+            if method.try_verified_info().is_none() {
+                return Ok(JitOutcome::NotHandled);
+            }
+            let compiled = if has_backend() {
+                compile(method, activation)
+            } else {
+                None
+            };
+            match compiled {
+                Some(handle) => {
+                    method.set_jit_state(JitState::Compiled(handle));
+                    STATS.with(|s| {
+                        let (ok, failed) = s.get();
+                        s.set((ok + 1, failed));
+                    });
+                    handle
+                }
+                None => {
+                    method.set_jit_state(JitState::Failed);
+                    STATS.with(|s| {
+                        let (ok, failed) = s.get();
+                        s.set((ok, failed + 1));
+                    });
+                    return Ok(JitOutcome::NotHandled);
+                }
+            }
+        }
+        JitState::Compiled(handle) => handle,
+    };
+
+    let Some(info) = COMPILED.with(|c| c.borrow().get(handle as usize).cloned()) else {
+        return Ok(JitOutcome::NotHandled);
+    };
+    let ret_kind = info.ret;
+
+    let params = method.resolved_param_config();
+    if arguments.len() != params.len() || params.len() > 8 {
+        return Ok(JitOutcome::NotHandled);
+    }
+    let mut args = [0.0f64; 9];
+    for (i, (arg, param)) in arguments.iter().zip(params.iter()).enumerate() {
+        let Some(kind) = num_kind(activation, param.param_type) else {
+            return Ok(JitOutcome::NotHandled);
+        };
+        let raw = match arg {
+            Value::Number(n) => n,
+            Value::Integer(n) => n as f64,
+            _ => return Ok(JitOutcome::NotHandled),
+        };
+        args[i + 1] = match kind {
+            NumKind::Number => raw,
+            NumKind::Int => to_i32(raw) as f64,
+            NumKind::Uint => to_i32(raw) as u32 as f64,
+        };
+    }
+
+    let result = BACKEND.with(|b| {
+        b.borrow()
+            .as_ref()
+            .and_then(|backend| backend.call(handle, &args[..params.len() + 1]))
+    });
+    let Some(result) = result else {
+        method.set_jit_state(JitState::Failed);
+        return Ok(JitOutcome::NotHandled);
+    };
+
+    let value = match ret_kind {
+        RetKind::Void => return Ok(JitOutcome::Done(Value::Undefined)),
+        RetKind::Num => Value::Number(result),
+        RetKind::Bool => Value::Bool(result != 0.0),
+    };
+    match method.resolved_return_type() {
+        Some(class) => Ok(JitOutcome::Done(value.coerce_to_type(activation, class)?)),
+        None => Ok(JitOutcome::Done(value)),
+    }
+}
+
+fn to_i32(n: f64) -> i32 {
+    if !n.is_finite() {
+        return 0;
+    }
+    let t = n.trunc();
+    let m = t - (t / 4294967296.0).floor() * 4294967296.0;
+    m as i64 as u32 as i32
+}
+
+fn compile<'gc>(method: Method<'gc>, activation: &mut Activation<'_, 'gc>) -> Option<u32> {
+    let name = || {
+        let mut w = crate::string::WString::new();
+        crate::avm2::function::display_function(&mut w, method);
+        w.to_utf8_lossy().to_string()
+    };
+    if method.is_variadic() || method.is_function() {
+        return None;
+    }
+    let flags = method.method().flags;
+    if flags.intersects(AbcMethodFlags::NEED_ACTIVATION | AbcMethodFlags::SET_DXNS) {
+        return None;
+    }
+    let info = method.try_verified_info()?;
+    if !info.exceptions.is_empty() {
+        return None;
+    }
+    let params = method.resolved_param_config();
+    if params.len() > 8 {
+        return None;
+    }
+    let body = method.body()?;
+    let num_locals = body.num_locals;
+    let num_params = params.len() as u32;
+    if num_locals < num_params + 1 {
+        return None;
+    }
+    let mut init = vec![Ty::Mixed];
+    for param in params {
+        num_kind(activation, param.param_type)?;
+        init.push(Ty::Num);
+    }
+    while init.len() < num_locals as usize {
+        init.push(Ty::Undef);
+    }
+    let ops = info.parsed_code.as_slice();
+    let an = match analyze(ops, init) {
+        Ok(an) => an,
+        Err(why) => {
+            tracing::debug!("jit: reject {}: {}", name(), why);
+            return None;
+        }
+    };
+    let ret = an.ret?;
+    let max_stack = an
+        .entry
+        .iter()
+        .flatten()
+        .map(|s| s.stack.len() + 1)
+        .max()
+        .unwrap_or(1) as u32;
+    let progress = Cell::new(0);
+    let Some(wasm) = codegen::generate(ops, &an, num_params, num_locals, max_stack, &progress)
+    else {
+        let ip = progress.get();
+        tracing::debug!(
+            "jit: reject {}: codegen at ip {} {:?} {:?}",
+            name(),
+            ip,
+            ops.get(ip),
+            an.entry.get(ip)
+        );
+        return None;
+    };
+    let handle = BACKEND.with(|b| {
+        b.borrow()
+            .as_ref()
+            .and_then(|backend| backend.instantiate(&wasm))
+    })?;
+    tracing::info!("jit: compiled {} ({} bytes)", name(), wasm.len());
+    let info = CompiledInfo { ret };
+    COMPILED.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.len() <= handle as usize {
+            c.resize(handle as usize + 1, info.clone());
+        }
+        c[handle as usize] = info;
+    });
+    Some(handle)
+}

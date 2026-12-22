@@ -50,6 +50,7 @@ mod flv;
 mod function;
 pub mod globals;
 mod index;
+pub mod jit;
 mod metadata;
 mod method;
 mod multiname;
