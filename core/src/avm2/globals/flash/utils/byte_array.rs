@@ -762,11 +762,7 @@ pub fn _uncompress<'gc>(
         let Some(buffer) = bytearray.decompress(algorithm) else {
             return Err(make_error_2058(activation));
         };
-        bytearray.clear();
-        bytearray
-            .write_bytes(&buffer)
-            .map_err(|e| e.to_avm(activation))?;
-        bytearray.set_position(0);
+        bytearray.replace_bytes(buffer);
     }
 
     Ok(Value::Undefined)
