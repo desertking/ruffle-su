@@ -1199,6 +1199,9 @@ pub async fn request_adapter_and_device(
         })?;
 
     let (device, queue) = request_device(&adapter).await?;
+    device.on_uncaptured_error(Arc::new(|error| {
+        tracing::error!("wgpu error: {error}");
+    }));
     Ok((adapter, device, queue))
 }
 
