@@ -340,6 +340,9 @@ impl RuffleHandle {
     /// Does not tick the core itself.
     pub fn restart_animation_loop(&self) {
         let _ = self.with_instance_mut(|instance| {
+            if !instance.background_tick_mode {
+                return;
+            }
             instance.background_tick_mode = false;
             if let Some(handler) = &instance.animation_handler {
                 let id = instance
