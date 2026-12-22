@@ -94,6 +94,25 @@ package {
             for (i = 0; i < 40; i++) {
                 m = sys.mathy(i - 20.5, i * 0.25);
             }
+            var dyn:Dyn = new Dyn();
+            var got:* = null;
+            for (i = 0; i < 40; i++) {
+                got = dyn.run(i);
+            }
+            trace("dyn", got, dyn.hits, dyn.tag, dyn.list.length, Dyn.counter, dyn.obj.k);
+            dyn.callback = null;
+            try {
+                dyn.run(1);
+            } catch (e3:TypeError) {
+                trace("dyn null", e3.errorID, dyn.hits);
+            }
+            dyn.callback = function():void { throw new Error("cb"); };
+            try {
+                dyn.run(2);
+            } catch (e4:Error) {
+                trace("dyn throw", e4.message, dyn.hits);
+            }
+            trace("any eq", dyn.same(1, "1"), dyn.same(null, undefined), dyn.same(dyn, dyn.obj));
             trace("math", m, sys.mathy(-0, 0), sys.mathy(NaN, 1), sys.same(a, a), sys.same(a, b), sys.same(null, b));
         }
     }
@@ -169,6 +188,40 @@ class Body {
         var r:uint = big - k;
         n = r;
         return r;
+    }
+}
+
+class Dyn {
+    public static var counter:int = 0;
+    public var hits:int = 0;
+    public var tag:String = "t";
+    public var list:Array = [];
+    public var obj:Object = {k: 1};
+    public var anything:* = 5;
+    public var callback:Function;
+
+    public function Dyn() {
+        var self:Dyn = this;
+        callback = function():void { self.hits++; };
+    }
+
+    public function run(i:int):* {
+        callback();
+        counter = counter + 1;
+        Dyn.counter += 1;
+        tag = "x" + i;
+        list.push(i);
+        obj.k = obj.k + i;
+        anything = obj;
+        if (anything) {
+            hits = hits + 1;
+        }
+        var n:Number = Number(list[0]) + list.length;
+        return n + obj.k;
+    }
+
+    public function same(a:*, b:*):Boolean {
+        return a == b && !(a === b) || a === b;
     }
 }
 

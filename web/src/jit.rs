@@ -34,6 +34,96 @@ pub fn su_jit_native(id: u32) -> f64 {
 }
 
 #[wasm_bindgen]
+pub fn su_jit_get_any(handle: f64, slot: u32) -> f64 {
+    ruffle_core::helper_get_any(handle, slot)
+}
+
+#[wasm_bindgen]
+pub fn su_jit_set_coerce(handle: f64, slot: u32, value: f64, kind: u32) {
+    ruffle_core::helper_set_coerce(handle, slot, value, kind)
+}
+
+#[wasm_bindgen]
+pub fn su_jit_any_op(op: u32, idx: f64) -> f64 {
+    ruffle_core::helper_any_op(op, idx)
+}
+
+#[wasm_bindgen]
+pub fn su_jit_coerce(class_id: u32, idx: f64) -> f64 {
+    ruffle_core::helper_coerce(class_id, idx)
+}
+
+#[wasm_bindgen]
+pub fn su_jit_call_prop(recv_kind: u32, recv: f64, mn: u32) -> f64 {
+    ruffle_core::helper_call_prop(recv_kind, recv, mn)
+}
+
+#[wasm_bindgen]
+pub fn su_jit_get_prop(recv_kind: u32, recv: f64, mn: u32) -> f64 {
+    ruffle_core::helper_get_prop(recv_kind, recv, mn)
+}
+
+#[wasm_bindgen]
+pub fn su_jit_set_prop(recv_kind: u32, recv: f64, mn: u32, value_kind: u32, value: f64) {
+    ruffle_core::helper_set_prop(recv_kind, recv, mn, value_kind, value)
+}
+
+#[wasm_bindgen]
+pub fn su_jit_equals(ka: u32, a: f64, kb: u32, b: f64, strict: u32) -> f64 {
+    ruffle_core::helper_equals(ka, a, kb, b, strict)
+}
+
+#[wasm_bindgen]
+pub fn su_jit_outer(index: u32, expected: f64) -> f64 {
+    ruffle_core::helper_outer(index, expected)
+}
+
+#[wasm_bindgen]
+pub fn su_jit_add(ka: u32, a: f64, kb: u32, b: f64, unused: u32) -> f64 {
+    ruffle_core::helper_add(ka, a, kb, b, unused)
+}
+
+#[wasm_bindgen]
+pub fn su_jit_push_string(id: u32) -> f64 {
+    ruffle_core::helper_push_string(id)
+}
+
+#[wasm_bindgen]
+pub fn su_jit_exec(site: u32, result_kind: u32) -> f64 {
+    ruffle_core::helper_exec(site, result_kind)
+}
+
+#[wasm_bindgen]
+pub fn su_jit_native_any(site: u32, push: u32) -> f64 {
+    ruffle_core::helper_native_any(site, push)
+}
+
+#[wasm_bindgen]
+pub fn su_jit_resolve(handle: f64, disp: u32, site: u32) -> i32 {
+    ruffle_core::helper_resolve(handle, disp, site)
+}
+
+#[wasm_bindgen]
+pub fn su_jit_pending() -> i32 {
+    ruffle_core::helper_pending()
+}
+
+#[wasm_bindgen]
+pub fn su_jit_finish(handle: f64, disp: u32, site: u32) -> f64 {
+    ruffle_core::helper_finish(handle, disp, site)
+}
+
+#[wasm_bindgen]
+pub fn su_jit_push_frame(handle: f64, disp: u32) -> f64 {
+    ruffle_core::helper_push_frame(handle, disp)
+}
+
+#[wasm_bindgen]
+pub fn su_jit_pop_frame() -> i32 {
+    ruffle_core::helper_pop_frame()
+}
+
+#[wasm_bindgen]
 pub fn su_jit_status() -> i32 {
     ruffle_core::helper_status()
 }
@@ -48,7 +138,7 @@ pub fn su_jit_deopt_val(kind: u32, value: f64) {
     ruffle_core::helper_deopt_val(kind, value)
 }
 
-fn helper_imports() -> Option<Object> {
+fn helper_imports(table: &WebAssembly::Table) -> Option<Object> {
     let exports = wasm_bindgen::exports();
     let helpers = Object::new();
     for (key, name) in [
@@ -61,6 +151,24 @@ fn helper_imports() -> Option<Object> {
         ("i", "su_jit_call"),
         ("j", "su_jit_status"),
         ("k", "su_jit_native"),
+        ("l", "su_jit_get_any"),
+        ("n", "su_jit_set_coerce"),
+        ("o", "su_jit_any_op"),
+        ("p", "su_jit_coerce"),
+        ("q", "su_jit_call_prop"),
+        ("r", "su_jit_get_prop"),
+        ("s", "su_jit_set_prop"),
+        ("u", "su_jit_equals"),
+        ("v", "su_jit_outer"),
+        ("w", "su_jit_add"),
+        ("x", "su_jit_push_string"),
+        ("y", "su_jit_exec"),
+        ("z", "su_jit_native_any"),
+        ("A", "su_jit_resolve"),
+        ("B", "su_jit_pending"),
+        ("C", "su_jit_finish"),
+        ("D", "su_jit_push_frame"),
+        ("E", "su_jit_pop_frame"),
     ] {
         let f = Reflect::get(&exports, &JsValue::from_str(name)).ok()?;
         if !f.is_function() {
@@ -69,6 +177,7 @@ fn helper_imports() -> Option<Object> {
         Reflect::set(&helpers, &JsValue::from_str(key), &f).ok()?;
     }
     Reflect::set(&helpers, &JsValue::from_str("m"), &wasm_bindgen::memory()).ok()?;
+    Reflect::set(&helpers, &JsValue::from_str("t"), table).ok()?;
     let imports = Object::new();
     Reflect::set(&imports, &JsValue::from_str("h"), &helpers).ok()?;
     Some(imports)
@@ -78,11 +187,21 @@ fn helper_imports() -> Option<Object> {
 pub struct WebJit {
     functions: RefCell<Vec<Function>>,
     imports: RefCell<Option<Object>>,
+    table: RefCell<Option<WebAssembly::Table>>,
 }
 
 impl ruffle_core::JitBackend for WebJit {
     fn shares_memory(&self) -> bool {
         true
+    }
+
+    fn supports_direct_calls(&self) -> bool {
+        Reflect::get(
+            &js_sys::global(),
+            &JsValue::from_str("RUFFLE_SU_JIT_NODIRECT"),
+        )
+        .map(|v| !v.is_truthy())
+        .unwrap_or(true)
     }
 
     fn instantiate(&self, wasm: &[u8]) -> Option<u32> {
@@ -94,10 +213,30 @@ impl ruffle_core::JitBackend for WebJit {
                 return None;
             }
         };
+        let table = {
+            let mut table = self.table.borrow_mut();
+            if table.is_none() {
+                let descriptor = Object::new();
+                Reflect::set(
+                    &descriptor,
+                    &JsValue::from_str("element"),
+                    &JsValue::from_str("anyfunc"),
+                )
+                .ok()?;
+                Reflect::set(
+                    &descriptor,
+                    &JsValue::from_str("initial"),
+                    &JsValue::from_f64(0.0),
+                )
+                .ok()?;
+                *table = WebAssembly::Table::new(&descriptor).ok();
+            }
+            table.clone()?
+        };
         let imports = {
             let mut cached = self.imports.borrow_mut();
             if cached.is_none() {
-                *cached = helper_imports();
+                *cached = helper_imports(&table);
             }
             cached.clone()?
         };
@@ -113,6 +252,11 @@ impl ruffle_core::JitBackend for WebJit {
             .dyn_into::<Function>()
             .ok()?;
         let mut functions = self.functions.borrow_mut();
+        let index = functions.len() as u32;
+        if table.length() <= index {
+            table.grow(index + 1 - table.length()).ok()?;
+        }
+        table.set(index, &function).ok()?;
         functions.push(function);
         Some(functions.len() as u32 - 1)
     }
@@ -161,5 +305,8 @@ pub fn install_if_enabled() {
         Some(t) => ruffle_core::set_jit_backend_factory(new_backend, t as u16, 5000),
         None => ruffle_core::set_jit_backend(Some(new_backend())),
     }
-    tracing::info!("su-jit: enabled");
+    tracing::info!(
+        "su-jit: enabled, layout {}",
+        ruffle_core::jit_layout_debug()
+    );
 }

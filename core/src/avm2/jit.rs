@@ -1,3 +1,4 @@
+use crate::avm2::Multiname;
 use crate::avm2::activation::Activation;
 use crate::avm2::class::Class;
 use crate::avm2::error::Error;
@@ -5,6 +6,7 @@ use crate::avm2::function::FunctionArgs;
 use crate::avm2::method::Method;
 use crate::avm2::object::{Object, ScriptObjectData, ScriptObjectWrapper, TObject};
 use crate::avm2::op::Op;
+use crate::avm2::scope::ScopeChain;
 use crate::avm2::value::Value;
 use gc_arena::{Gc, Mutation};
 use std::cell::{Cell, RefCell, UnsafeCell};
@@ -16,13 +18,19 @@ pub trait JitBackend {
     fn shares_memory(&self) -> bool {
         false
     }
+    fn supports_direct_calls(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Debug)]
 struct MemLayout {
+    vtable_off: u32,
     slots_ptr: u32,
     value_size: u32,
     tags: Vec<(u32, u8, u8)>,
+    bool_tags: Vec<(u32, u8)>,
+    bool_off: u32,
     num_off: u32,
     int_off: u32,
 }
@@ -85,6 +93,26 @@ fn probe_layout() -> Option<MemLayout> {
             return None;
         }
     }
+    let (bt, bf) = (&others[2], &others[3]);
+    let bool_payload: Vec<usize> = (0..size).filter(|&k| bt[k] != bf[k]).collect();
+    if bool_payload.len() != 1 || bt[bool_payload[0]] != 1 || bf[bool_payload[0]] != 0 {
+        return None;
+    }
+    let bool_off = bool_payload[0];
+    let variants = [&n1, &i1, &others[0], &others[1], bt];
+    let bool_tags: Vec<(u32, u8)> = (0..size)
+        .filter(|&k| k != bool_off)
+        .filter(|&k| n1[k] == n2[k] && i1[k] == i2[k] && bt[k] == bf[k])
+        .filter(|&k| variants.iter().any(|v| v[k] != bt[k]))
+        .map(|k| (k as u32, bt[k]))
+        .collect();
+    if bool_tags.is_empty()
+        || bool_tags
+            .iter()
+            .any(|&(k, _)| (num_off..num_off + 8).contains(&(k as usize)))
+    {
+        return None;
+    }
     let probe: Box<[u32]> = vec![11, 22, 33].into_boxed_slice();
     let data = probe.as_ptr() as usize;
     let raw: [usize; 2] = unsafe { std::mem::transmute::<Box<[u32]>, [usize; 2]>(probe) };
@@ -93,12 +121,18 @@ fn probe_layout() -> Option<MemLayout> {
         return None;
     }
     let _ = unsafe { std::mem::transmute::<[usize; 2], Box<[u32]>>(raw) };
+    if std::mem::size_of::<gc_arena::lock::Lock<crate::avm2::vtable::VTable>>() != 4 {
+        return None;
+    }
     Some(MemLayout {
+        vtable_off: crate::avm2::object::VTABLE_FIELD_OFFSET as u32,
         slots_ptr: (crate::avm2::object::SLOTS_FIELD_OFFSET + ptr_index * 4) as u32,
         value_size: size as u32,
         tags: tag_pos.iter().map(|&k| (k as u32, n1[k], i1[k])).collect(),
         num_off: num_off as u32,
         int_off: int_off as u32,
+        bool_tags,
+        bool_off: bool_off as u32,
     })
 }
 
@@ -112,6 +146,7 @@ enum RetKind {
     Num,
     Bool,
     Obj,
+    Any,
 }
 
 #[derive(Clone, Copy)]
@@ -139,15 +174,257 @@ fn base_of(handle: f64) -> Option<ScriptObjectWrapper<'static>> {
     }
 }
 
+const CACHE_SIZE: usize = 4096;
+
+type ObjCache = (u32, Vec<Option<(u32, Entry)>>);
+
+fn cache_slot(base: f64) -> usize {
+    ((base as usize) >> 3) & (CACHE_SIZE - 1)
+}
+
+fn remember(rt: &mut Runtime, entry: Entry) {
+    if rt.objects.last().is_some_and(|e| e.base == entry.base) {
+        return;
+    }
+    rt.objects.push(entry);
+}
+
+fn cache_only(entry: Entry) {
+    OBJ_CACHE.with(|c| {
+        let c = unsafe { &mut *c.get() };
+        if c.1.is_empty() {
+            c.1 = vec![None; CACHE_SIZE];
+        }
+        c.1[cache_slot(entry.base)] = Some((c.0, entry));
+    });
+}
+
+fn cached(handle: f64) -> Option<Object<'static>> {
+    OBJ_CACHE.with(|c| {
+        let c = unsafe { &*c.get() };
+        match c.1.get(cache_slot(handle)) {
+            Some(Some((g, e))) if *g == c.0 && e.base == handle => Some(e.object),
+            _ => None,
+        }
+    })
+}
+
+fn new_generation() {
+    OBJ_CACHE.with(|c| {
+        let c = unsafe { &mut *c.get() };
+        c.0 = c.0.wrapping_add(1);
+    });
+}
+
 fn find_object(rt: &Runtime, handle: f64) -> Option<Object<'static>> {
-    rt.objects
-        .iter()
-        .rev()
-        .find(|e| e.base == handle)
-        .map(|e| e.object)
+    if let Some(o) = cached(handle) {
+        return Some(o);
+    }
+    let found = rt.objects.iter().rev().find(|e| e.base == handle).copied();
+    if let Some(e) = found {
+        cache_only(e);
+        return Some(e.object);
+    }
+    global_const(handle)
+}
+
+fn global_const(handle: f64) -> Option<Object<'static>> {
+    GLOBAL_CONSTS.with(|g| {
+        g.borrow()
+            .iter()
+            .find(|e| e.base == handle)
+            .map(|e| e.object)
+    })
+}
+
+#[derive(Clone, Copy)]
+enum ParamKind {
+    Number,
+    Other,
+    Obj(Class<'static>),
+    Star,
+}
+
+#[derive(Clone)]
+struct DirectInfo {
+    ok: bool,
+    needs_frame: bool,
+    movie: usize,
+    ret: RetKind,
+    params: Vec<ParamKind>,
+}
+
+type Forced = (
+    Method<'static>,
+    usize,
+    Vec<Value<'static>>,
+    Vec<Value<'static>>,
+);
+
+struct Site {
+    args: Vec<Ty<'static>>,
+    code: u32,
+    movie: usize,
+}
+
+pub fn helper_resolve(handle: f64, disp: u32, site: u32) -> i32 {
+    let Some(base) = base_of(handle) else {
+        return -1;
+    };
+    let Some(method) = base.vtable().get_method(disp as usize) else {
+        return -1;
+    };
+    let h = match method.jit_state() {
+        JitState::Compiled(h) => h,
+        JitState::Counting(_) => return -2,
+        JitState::Failed => return -1,
+    };
+    let info = DIRECT.with(|d| d.borrow().get(h as usize).cloned());
+    let Some(info) = info.filter(|i| i.ok) else {
+        tracing::debug!("su-jit: callee not direct-safe {}", method_name(method));
+        return -1;
+    };
+    let ok = SITES.with(|s| {
+        let s = s.borrow();
+        let Some(site) = s.get(site as usize) else {
+            return false;
+        };
+        if site.args.len() != info.params.len() {
+            return false;
+        }
+        if info.needs_frame && (site.movie != info.movie || !frame_direct()) {
+            return false;
+        }
+        let ret_ok = match site.code {
+            0 => info.ret == RetKind::Num,
+            1 => info.ret == RetKind::Bool,
+            3 => info.ret == RetKind::Void,
+            _ => false,
+        };
+        ret_ok
+            && site
+                .args
+                .iter()
+                .zip(info.params.iter())
+                .all(|(a, p)| match p {
+                    ParamKind::Number => a.numeric(),
+                    ParamKind::Obj(c) => match a {
+                        Ty::Null => true,
+                        Ty::Obj(ac) => ac.has_class_in_chain(*c),
+                        _ => false,
+                    },
+                    ParamKind::Star => *a == Ty::Any,
+                    ParamKind::Other => false,
+                })
+    });
+    if !ok {
+        tracing::debug!("su-jit: no direct call to {}", method_name(method));
+    }
+    if ok {
+        h as i32 | ((info.needs_frame as i32) << 30)
+    } else {
+        -1
+    }
+}
+
+pub fn helper_push_frame(handle: f64, disp: u32) -> f64 {
+    let method = base_of(handle).and_then(|b| b.vtable().get_method(disp as usize));
+    if let (Some(method), Some(activation)) = (method, activation_ptr()) {
+        let mc = activation.gc();
+        activation.context.avm2.push_call(mc, method);
+    }
+    0.0
+}
+
+pub fn helper_pop_frame() -> i32 {
+    if let Some(activation) = activation_ptr() {
+        let mc = activation.gc();
+        activation.context.avm2.pop_call(mc);
+    }
+    0
+}
+
+fn frame_direct() -> bool {
+    FRAME_DIRECT.with(|f| f.get())
+}
+
+pub fn set_jit_frame_direct(on: bool) {
+    FRAME_DIRECT.with(|f| f.set(on));
+}
+
+fn method_name(method: Method<'_>) -> String {
+    let mut w = crate::string::WString::new();
+    crate::avm2::function::display_function(&mut w, method);
+    w.to_utf8_lossy().to_string()
+}
+
+pub fn helper_pending() -> i32 {
+    with_runtime(|rt| rt.deopt.is_some() as i32)
+}
+
+pub fn helper_finish(handle: f64, disp: u32, site: u32) -> f64 {
+    let code = SITES.with(|s| s.borrow().get(site as usize).map(|s| s.code));
+    let receiver = with_runtime(|rt| find_object(rt, handle));
+    let (Some(code), Some(receiver), Some(activation)) = (code, receiver, activation_ptr()) else {
+        with_runtime(|rt| rt.bad = true);
+        return 0.0;
+    };
+    let Some(method) = receiver.vtable().get_method(disp as usize) else {
+        with_runtime(|rt| rt.bad = true);
+        return 0.0;
+    };
+    let num_locals = method.body().map(|b| b.num_locals as usize).unwrap_or(0);
+    let num_params = method.resolved_param_config().len();
+    let Some((ip, values)) = with_runtime(|rt| rt.deopt.take()) else {
+        return 0.0;
+    };
+    let (locals, stack) = with_runtime(|rt| {
+        let mut locals = Vec::new();
+        let mut stack = Vec::new();
+        for (i, (kind, v)) in values.into_iter().enumerate() {
+            let value: Value<'static> = to_value(&rt.objects, &rt.values, kind, v);
+            if i < num_locals {
+                locals.push(value);
+            } else {
+                stack.push(value);
+            }
+        }
+        (locals, stack)
+    });
+    let args: Vec<Value<'static>> = locals.iter().skip(1).take(num_params).copied().collect();
+    tracing::debug!("su-jit: direct deopt at ip {}", ip);
+    FORCED.with(|f| *f.borrow_mut() = Some((method, ip as usize, locals, stack)));
+    DEOPTS.with(|d| d.set(d.get() + 1));
+    let result = Value::Object(receiver).call_method_with_args(
+        disp as usize,
+        FunctionArgs::from_slice(&args),
+        activation,
+    );
+    FORCED.with(|f| f.borrow_mut().take());
+    match result {
+        Ok(v) => match code {
+            0 => match v {
+                Value::Number(n) => n,
+                Value::Integer(i) => i as f64,
+                _ => {
+                    with_runtime(|rt| rt.bad = true);
+                    f64::NAN
+                }
+            },
+            1 => v.coerce_to_boolean() as u8 as f64,
+            _ => 0.0,
+        },
+        Err(e) => {
+            set_error(e);
+            0.0
+        }
+    }
 }
 
 struct Runtime {
+    values: Vec<Value<'static>>,
+    depth: u32,
+    scope: Option<ScopeChain<'static>>,
     objects: Vec<Entry>,
     spare: Vec<Entry>,
     activation: *mut (),
@@ -164,6 +441,9 @@ thread_local! {
     static RET_KINDS: RefCell<Vec<(RetKind, bool)>> = const { RefCell::new(Vec::new()) };
     static RUNTIME: UnsafeCell<Runtime> = const {
         UnsafeCell::new(Runtime {
+            values: Vec::new(),
+            depth: 0,
+            scope: None,
             objects: Vec::new(),
             spare: Vec::new(),
             activation: std::ptr::null_mut(),
@@ -176,7 +456,18 @@ thread_local! {
     };
     static DEOPTS: Cell<u32> = const { Cell::new(0) };
     static GEN_IP: Cell<usize> = const { Cell::new(0) };
+    static FRAME_DIRECT: Cell<bool> = const { Cell::new(true) };
     static CONSTS: RefCell<Vec<Vec<Object<'static>>>> = const { RefCell::new(Vec::new()) };
+    static CLASSES: RefCell<Vec<Class<'static>>> = const { RefCell::new(Vec::new()) };
+    static STRINGS: RefCell<Vec<crate::string::AvmAtom<'static>>> = const { RefCell::new(Vec::new()) };
+    static GENERIC: RefCell<Vec<Op<'static>>> = const { RefCell::new(Vec::new()) };
+    static NATIVE_SITES: RefCell<Vec<Native>> = const { RefCell::new(Vec::new()) };
+    static GLOBAL_CONSTS: RefCell<Vec<Entry>> = const { RefCell::new(Vec::new()) };
+    static DIRECT: RefCell<Vec<DirectInfo>> = const { RefCell::new(Vec::new()) };
+    static SITES: RefCell<Vec<Site>> = const { RefCell::new(Vec::new()) };
+    static FORCED: RefCell<Option<Forced>> = const { RefCell::new(None) };
+    static OBJ_CACHE: UnsafeCell<ObjCache> = const { UnsafeCell::new((0, Vec::new())) };
+    static MULTINAMES: RefCell<Vec<Gc<'static, Multiname<'static>>>> = const { RefCell::new(Vec::new()) };
 }
 
 fn with_runtime<R>(f: impl FnOnce(&mut Runtime) -> R) -> R {
@@ -184,6 +475,10 @@ fn with_runtime<R>(f: impl FnOnce(&mut Runtime) -> R) -> R {
 }
 
 const MAX_OBJECTS: usize = 1 << 20;
+
+pub fn jit_layout_debug() -> String {
+    LAYOUT.with(|l| format!("{l:?}"))
+}
 
 pub fn set_jit_backend(backend: Option<Box<dyn JitBackend>>) {
     BACKEND.with(|b| *b.borrow_mut() = backend);
@@ -255,7 +550,7 @@ pub fn helper_get_obj(handle: f64, slot: u32) -> f64 {
                     return -2.0;
                 }
                 let entry = Entry::new(o);
-                rt.objects.push(entry);
+                remember(rt, entry);
                 entry.base
             }
             _ => -2.0,
@@ -302,13 +597,19 @@ pub fn helper_status() -> i32 {
     with_runtime(|rt| rt.error.is_some() as i32)
 }
 
-pub fn helper_call(handle: f64, disp: u32, ret: u32) -> f64 {
+pub fn helper_call(handle: f64, disp: u32, code: u32) -> f64 {
+    let ret = code & 15;
+    let receiver_kind = code >> 4;
     let prepared = with_runtime(|rt| {
         let raw = std::mem::take(&mut rt.call_args);
-        let receiver = find_object(rt, handle)?;
+        let receiver = if receiver_kind == 5 {
+            to_value(&rt.objects, &rt.values, 5, handle)
+        } else {
+            Value::Object(find_object(rt, handle)?)
+        };
         let args: Vec<Value<'static>> = raw
             .iter()
-            .map(|&(kind, v)| to_value(&rt.objects, kind, v))
+            .map(|&(kind, v)| to_value(&rt.objects, &rt.values, kind, v))
             .collect();
         if rt.activation.is_null() {
             return None;
@@ -320,11 +621,9 @@ pub fn helper_call(handle: f64, disp: u32, ret: u32) -> f64 {
         return 0.0;
     };
     let activation = unsafe { &mut *(activation as *mut Activation<'static, 'static>) };
-    let result = Value::Object(receiver).call_method_with_args(
-        disp as usize,
-        FunctionArgs::from_slice(&args),
-        activation,
-    );
+    let result = receiver.null_check(activation, None).and_then(|receiver| {
+        receiver.call_method_with_args(disp as usize, FunctionArgs::from_slice(&args), activation)
+    });
     with_runtime(|rt| match result {
         Err(e) => {
             rt.error = Some(e);
@@ -349,14 +648,358 @@ pub fn helper_call(handle: f64, disp: u32, ret: u32) -> f64 {
             2 => match v {
                 Value::Object(o) => {
                     let entry = Entry::new(o);
-                    rt.objects.push(entry);
+                    remember(rt, entry);
                     entry.base
                 }
                 _ => -1.0,
             },
+            4 => push_value(rt, v),
             _ => 0.0,
         },
     })
+}
+
+fn push_value(rt: &mut Runtime, v: Value<'_>) -> f64 {
+    if rt.values.len() >= MAX_OBJECTS {
+        return -2.0;
+    }
+    rt.values
+        .push(unsafe { std::mem::transmute::<Value<'_>, Value<'static>>(v) });
+    (rt.values.len() - 1) as f64
+}
+
+fn activation_ptr() -> Option<&'static mut Activation<'static, 'static>> {
+    let ptr = with_runtime(|rt| rt.activation);
+    if ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { &mut *(ptr as *mut Activation<'static, 'static>) })
+    }
+}
+
+fn value_of(kind: u32, v: f64) -> Value<'static> {
+    with_runtime(|rt| to_value(&rt.objects, &rt.values, kind, v))
+}
+
+fn set_error(e: Error<'_>) {
+    let e = unsafe { std::mem::transmute::<Error<'_>, Error<'static>>(e) };
+    with_runtime(|rt| rt.error = Some(e));
+}
+
+fn store_result(kind: u32, v: Value<'_>) -> f64 {
+    with_runtime(|rt| match kind {
+        2 => match v {
+            Value::Object(o) => {
+                let entry = Entry::new(o);
+                remember(rt, entry);
+                entry.base
+            }
+            _ => -1.0,
+        },
+        _ => push_value(rt, v),
+    })
+}
+
+pub fn helper_get_any(handle: f64, slot: u32) -> f64 {
+    let Some(base) = base_of(handle) else {
+        return -2.0;
+    };
+    let v = base.get_slot(slot as usize);
+    with_runtime(|rt| push_value(rt, v))
+}
+
+pub fn helper_set_coerce(handle: f64, slot: u32, value: f64, kind: u32) {
+    let receiver = with_runtime(|rt| find_object(rt, handle));
+    let (Some(receiver), Some(activation)) = (receiver, activation_ptr()) else {
+        with_runtime(|rt| rt.bad = true);
+        return;
+    };
+    let value = value_of(kind, value);
+    if let Err(e) = receiver.set_slot(slot as usize, value, activation) {
+        set_error(e);
+    }
+}
+
+pub fn helper_any_op(op: u32, idx: f64) -> f64 {
+    let v = value_of(5, idx);
+    if op == 0 {
+        return v.coerce_to_boolean() as u8 as f64;
+    }
+    let Some(activation) = activation_ptr() else {
+        with_runtime(|rt| rt.bad = true);
+        return f64::NAN;
+    };
+    let r = match op {
+        1 => v.coerce_to_number(activation),
+        2 => v.coerce_to_i32(activation).map(|i| i as f64),
+        _ => v.coerce_to_u32(activation).map(|i| i as f64),
+    };
+    r.unwrap_or_else(|e| {
+        set_error(e);
+        0.0
+    })
+}
+
+pub fn helper_coerce(class_id: u32, idx: f64) -> f64 {
+    let v = value_of(5, idx);
+    let class = CLASSES.with(|c| c.borrow().get(class_id as usize).copied());
+    let (Some(class), Some(activation)) = (class, activation_ptr()) else {
+        with_runtime(|rt| rt.bad = true);
+        return -1.0;
+    };
+    match v.coerce_to_type(activation, class) {
+        Ok(v) => store_result(2, v),
+        Err(e) => {
+            set_error(e);
+            -1.0
+        }
+    }
+}
+
+fn multiname(id: u32) -> Option<Gc<'static, Multiname<'static>>> {
+    MULTINAMES.with(|m| m.borrow().get(id as usize).copied())
+}
+
+pub fn helper_call_prop(recv_kind: u32, recv: f64, mn: u32) -> f64 {
+    let args: Vec<Value<'static>> = with_runtime(|rt| {
+        std::mem::take(&mut rt.call_args)
+            .iter()
+            .map(|&(kind, v)| to_value(&rt.objects, &rt.values, kind, v))
+            .collect()
+    });
+    let receiver = value_of(recv_kind, recv);
+    let (Some(mn), Some(activation)) = (multiname(mn), activation_ptr()) else {
+        with_runtime(|rt| rt.bad = true);
+        return -2.0;
+    };
+    let r = receiver
+        .null_check(activation, Some(&mn))
+        .and_then(|r| r.call_property(&mn, FunctionArgs::from_slice(&args), activation));
+    match r {
+        Ok(v) => store_result(5, v),
+        Err(e) => {
+            set_error(e);
+            0.0
+        }
+    }
+}
+
+pub fn helper_get_prop(recv_kind: u32, recv: f64, mn: u32) -> f64 {
+    let receiver = value_of(recv_kind, recv);
+    let (Some(mn), Some(activation)) = (multiname(mn), activation_ptr()) else {
+        with_runtime(|rt| rt.bad = true);
+        return -2.0;
+    };
+    let r = receiver
+        .null_check(activation, Some(&mn))
+        .and_then(|r| r.get_property(&mn, activation));
+    match r {
+        Ok(v) => store_result(5, v),
+        Err(e) => {
+            set_error(e);
+            0.0
+        }
+    }
+}
+
+pub fn helper_set_prop(recv_kind: u32, recv: f64, mn: u32, value_kind: u32, value: f64) {
+    let receiver = value_of(recv_kind, recv);
+    let value = value_of(value_kind, value);
+    let (Some(mn), Some(activation)) = (multiname(mn), activation_ptr()) else {
+        with_runtime(|rt| rt.bad = true);
+        return;
+    };
+    let r = receiver
+        .null_check(activation, Some(&mn))
+        .and_then(|r| r.set_property(&mn, value, activation));
+    if let Err(e) = r {
+        set_error(e);
+    }
+}
+
+pub fn helper_equals(ka: u32, a: f64, kb: u32, b: f64, strict: u32) -> f64 {
+    let a = value_of(ka, a);
+    let b = value_of(kb, b);
+    if strict != 0 {
+        return a.strict_eq(&b) as u8 as f64;
+    }
+    let Some(activation) = activation_ptr() else {
+        with_runtime(|rt| rt.bad = true);
+        return 0.0;
+    };
+    match a.abstract_eq(&b, activation) {
+        Ok(r) => r as u8 as f64,
+        Err(e) => {
+            set_error(e);
+            0.0
+        }
+    }
+}
+
+pub fn helper_add(ka: u32, a: f64, kb: u32, b: f64, _unused: u32) -> f64 {
+    let a = value_of(ka, a);
+    let b = value_of(kb, b);
+    let Some(activation) = activation_ptr() else {
+        with_runtime(|rt| rt.bad = true);
+        return -2.0;
+    };
+    match activation.add_values(a, b) {
+        Ok(v) => with_runtime(|rt| push_value(rt, v)),
+        Err(e) => {
+            set_error(e);
+            0.0
+        }
+    }
+}
+
+pub fn helper_push_string(id: u32) -> f64 {
+    let Some(atom) = STRINGS.with(|s| s.borrow().get(id as usize).copied()) else {
+        with_runtime(|rt| rt.bad = true);
+        return -2.0;
+    };
+    with_runtime(|rt| push_value(rt, Value::from(atom)))
+}
+
+pub fn helper_exec(site: u32, result_kind: u32) -> f64 {
+    let args: Vec<Value<'static>> = with_runtime(|rt| {
+        std::mem::take(&mut rt.call_args)
+            .iter()
+            .map(|&(kind, v)| to_value(&rt.objects, &rt.values, kind, v))
+            .collect()
+    });
+    let op = GENERIC.with(|g| g.borrow().get(site as usize).copied());
+    let scope = with_runtime(|rt| rt.scope);
+    let (Some(op), Some(scope), Some(activation)) = (op, scope, activation_ptr()) else {
+        with_runtime(|rt| rt.bad = true);
+        return 0.0;
+    };
+    let pushes = result_kind != 3;
+    match Activation::exec_detached_op(activation.context, scope, op, &args, pushes) {
+        Ok(None) => 0.0,
+        Ok(Some(v)) => match result_kind {
+            0 => match v {
+                Value::Number(n) => n,
+                Value::Integer(i) => i as f64,
+                _ => {
+                    with_runtime(|rt| rt.bad = true);
+                    f64::NAN
+                }
+            },
+            1 => v.coerce_to_boolean() as u8 as f64,
+            _ => with_runtime(|rt| push_value(rt, v)),
+        },
+        Err(e) => {
+            set_error(e);
+            0.0
+        }
+    }
+}
+
+fn generic_site(op: Op<'_>) -> u32 {
+    let op = unsafe { std::mem::transmute::<Op<'_>, Op<'static>>(op) };
+    GENERIC.with(|g| {
+        let mut g = g.borrow_mut();
+        g.push(op);
+        (g.len() - 1) as u32
+    })
+}
+
+fn lazy_count(mn: Gc<'_, Multiname<'_>>) -> usize {
+    mn.has_lazy_name() as usize + mn.has_lazy_ns() as usize
+}
+
+fn generic_effect(op: &Op<'_>) -> Option<(usize, u32)> {
+    Some(match op {
+        Op::GetPropertyFast { multiname } | Op::GetPropertySlow { multiname } => {
+            (1 + lazy_count(*multiname), 5)
+        }
+        Op::SetPropertyFast { multiname } | Op::SetPropertySlow { multiname } => {
+            (2 + lazy_count(*multiname), 3)
+        }
+        Op::ConstructSlot { num_args, .. } | Op::Construct { num_args } => {
+            (1 + *num_args as usize, 5)
+        }
+        Op::ConstructProp {
+            multiname,
+            num_args,
+        } => (1 + *num_args as usize + lazy_count(*multiname), 5),
+        Op::NewArray { num_args } => (*num_args as usize, 5),
+        Op::DeleteProperty { multiname } => (1 + lazy_count(*multiname), 1),
+        Op::NewObject { num_args } => (2 * *num_args as usize, 5),
+        Op::ApplyType { num_types } => (1 + *num_types as usize, 5),
+        Op::CoerceO | Op::CoerceS | Op::ConvertO | Op::ConvertS | Op::TypeOf => (1, 5),
+        Op::AsType { .. } => (1, 5),
+        Op::IsType { .. } => (1, 1),
+        Op::AsTypeLate | Op::NextName | Op::NextValue => (2, 5),
+        Op::IsTypeLate | Op::InstanceOf | Op::In => (2, 1),
+        Op::Modulo | Op::Subtract { .. } | Op::Multiply | Op::Divide => (2, 0),
+        Op::HasNext => (2, 0),
+        Op::Negate | Op::Increment | Op::Decrement => (1, 0),
+        Op::LessThan | Op::LessEquals | Op::GreaterThan | Op::GreaterEquals => (2, 1),
+        _ => return None,
+    })
+}
+
+fn native_site(f: Native) -> u32 {
+    NATIVE_SITES.with(|n| {
+        let mut n = n.borrow_mut();
+        match n.iter().position(|x| std::ptr::fn_addr_eq(*x, f)) {
+            Some(i) => i as u32,
+            None => {
+                n.push(f);
+                (n.len() - 1) as u32
+            }
+        }
+    })
+}
+
+pub fn helper_native_any(site: u32, push: u32) -> f64 {
+    let mut args: Vec<Value<'static>> = with_runtime(|rt| {
+        std::mem::take(&mut rt.call_args)
+            .iter()
+            .map(|&(kind, v)| to_value(&rt.objects, &rt.values, kind, v))
+            .collect()
+    });
+    let f = NATIVE_SITES.with(|n| n.borrow().get(site as usize).copied());
+    let (Some(f), Some(activation)) = (f, activation_ptr()) else {
+        with_runtime(|rt| rt.bad = true);
+        return 0.0;
+    };
+    if args.is_empty() {
+        with_runtime(|rt| rt.bad = true);
+        return 0.0;
+    }
+    let receiver = args.remove(0);
+    let receiver = match receiver.null_check(activation, None) {
+        Ok(r) => r,
+        Err(e) => {
+            set_error(e);
+            return 0.0;
+        }
+    };
+    match f(activation, receiver, FunctionArgs::from_slice(&args)) {
+        Ok(v) if push != 0 => with_runtime(|rt| push_value(rt, v)),
+        Ok(_) => 0.0,
+        Err(e) => {
+            set_error(e);
+            0.0
+        }
+    }
+}
+
+pub fn helper_outer(index: u32, expected: f64) -> f64 {
+    let scope = with_runtime(|rt| rt.scope);
+    let Some(scope) = scope else {
+        return -2.0;
+    };
+    let Some(s) = scope.get(index as usize) else {
+        return -2.0;
+    };
+    let Value::Object(o) = s.values() else {
+        return -2.0;
+    };
+    let base = Gc::as_ptr(o.gc_base()) as usize as f64;
+    if base == expected { base } else { -2.0 }
 }
 
 pub fn helper_deopt_begin(ip: u32) {
@@ -434,7 +1077,13 @@ fn unerase<'gc>(o: Object<'static>) -> Object<'gc> {
     unsafe { std::mem::transmute::<Object<'static>, Object<'gc>>(o) }
 }
 
-fn to_value<'gc>(objects: &[Entry], kind: u32, v: f64) -> Value<'gc> {
+fn to_value<'gc>(objects: &[Entry], values: &[Value<'static>], kind: u32, v: f64) -> Value<'gc> {
+    if kind == 5 {
+        return values
+            .get(v as usize)
+            .map(|x| unsafe { std::mem::transmute::<Value<'static>, Value<'gc>>(*x) })
+            .unwrap_or(Value::Undefined);
+    }
     match kind {
         0 => Value::Number(v),
         1 => Value::Bool(v != 0.0),
@@ -442,11 +1091,10 @@ fn to_value<'gc>(objects: &[Entry], kind: u32, v: f64) -> Value<'gc> {
             if v < 0.0 {
                 Value::Null
             } else {
-                objects
-                    .iter()
-                    .rev()
-                    .find(|e| e.base == v)
-                    .map(|e| Value::Object(unerase(e.object)))
+                cached(v)
+                    .or_else(|| objects.iter().rev().find(|e| e.base == v).map(|e| e.object))
+                    .or_else(|| global_const(v))
+                    .map(|o| Value::Object(unerase(o)))
                     .unwrap_or(Value::Null)
             }
         }
@@ -456,10 +1104,34 @@ fn to_value<'gc>(objects: &[Entry], kind: u32, v: f64) -> Value<'gc> {
 
 pub fn try_exec<'gc>(
     method: Method<'gc>,
+    scope: ScopeChain<'gc>,
     receiver: Value<'gc>,
     arguments: FunctionArgs<'_, 'gc>,
+    bound_superclass: Option<crate::avm2::ClassObject<'gc>>,
+    callee: Option<crate::avm2::object::FunctionObject<'gc>>,
     activation: &mut Activation<'_, 'gc>,
 ) -> Result<JitOutcome<'gc>, Error<'gc>> {
+    let forced = FORCED.with(|f| {
+        let mut f = f.borrow_mut();
+        let erased = unsafe { std::mem::transmute::<Method<'gc>, Method<'static>>(method) };
+        if f.as_ref().is_some_and(|(m, ..)| *m == erased) {
+            f.take()
+        } else {
+            None
+        }
+    });
+    if let Some((_, ip, locals, stack)) = forced {
+        let cast = |v: Vec<Value<'static>>| -> Vec<Value<'gc>> {
+            v.into_iter()
+                .map(|x| unsafe { std::mem::transmute::<Value<'static>, Value<'gc>>(x) })
+                .collect()
+        };
+        return Ok(JitOutcome::Resume {
+            ip,
+            locals: cast(locals),
+            stack: cast(stack),
+        });
+    }
     let handle = match method.jit_state() {
         JitState::Failed => return Ok(JitOutcome::NotHandled),
         JitState::Counting(n) => {
@@ -471,7 +1143,7 @@ pub fn try_exec<'gc>(
                 return Ok(JitOutcome::NotHandled);
             }
             let compiled = if has_backend() {
-                compile(method, activation)
+                compile(method, scope, activation)
             } else {
                 None
             };
@@ -517,14 +1189,14 @@ pub fn try_exec<'gc>(
     }
     let mut objects: Vec<Entry> = with_runtime(|rt| std::mem::take(&mut rt.spare));
     objects.clear();
+    if with_runtime(|rt| rt.depth == 0) {
+        new_generation();
+    }
     let this_entry = Entry::new(this);
     objects.push(this_entry);
-    CONSTS.with(|c| {
-        if let Some(list) = c.borrow().get(handle as usize) {
-            objects.extend(list.iter().map(|o| Entry::new(*o)));
-        }
-    });
+    cache_only(this_entry);
     let mut args = [0.0f64; 9];
+    let mut pending: Vec<(usize, Value<'gc>)> = Vec::new();
     args[0] = this_entry.base;
     for (i, (arg, param)) in arguments.iter().zip(params.iter()).enumerate() {
         let slot = &mut args[i + 1];
@@ -543,13 +1215,24 @@ pub fn try_exec<'gc>(
             }
             None => {
                 let Some(class) = param.param_type else {
-                    return Ok(JitOutcome::NotHandled);
+                    pending.push((i + 1, arg));
+                    continue;
                 };
+                if class == activation.avm2().class_defs().object {
+                    let v = if matches!(arg, Value::Undefined) {
+                        Value::Null
+                    } else {
+                        arg
+                    };
+                    pending.push((i + 1, v));
+                    continue;
+                }
                 match arg {
                     Value::Null => *slot = -1.0,
                     Value::Object(o) if arg.is_of_type(class) => {
                         let entry = Entry::new(o);
                         objects.push(entry);
+                        cache_only(entry);
                         *slot = entry.base;
                     }
                     _ => return Ok(JitOutcome::NotHandled),
@@ -559,50 +1242,102 @@ pub fn try_exec<'gc>(
     }
 
     let mc: *const Mutation<'gc> = activation.gc();
-    let act_ptr = activation as *mut Activation<'_, 'gc> as *mut ();
-    let previous = with_runtime(|rt| {
-        (
-            std::mem::replace(&mut rt.objects, objects),
-            std::mem::replace(&mut rt.mc, mc.cast::<Mutation<'static>>()),
-            std::mem::replace(&mut rt.activation, act_ptr),
-            rt.deopt.take(),
-            std::mem::take(&mut rt.bad),
-            rt.error.take(),
-            std::mem::take(&mut rt.call_args),
-        )
-    });
+    let scope_static =
+        unsafe { std::mem::transmute::<ScopeChain<'gc>, ScopeChain<'static>>(scope) };
     let backend = BACKEND.with(|b| {
         b.borrow()
             .as_ref()
             .map(|b| b.as_ref() as *const dyn JitBackend)
     });
-    if makes_calls {
-        activation.context.avm2.push_call(activation.gc(), method);
-    }
-    let result =
-        backend.and_then(|backend| unsafe { &*backend }.call(handle, &args[..params.len() + 1]));
-    if makes_calls {
-        activation.context.avm2.pop_call(activation.gc());
-    }
+    let mut run = |act_ptr: *mut (), objects: Vec<Entry>, args: &mut [f64; 9]| {
+        let previous = with_runtime(|rt| {
+            if rt.depth == 0 {
+                rt.values.clear();
+            }
+            rt.depth += 1;
+            for (i, v) in pending.drain(..) {
+                args[i] = rt.values.len() as f64;
+                rt.values
+                    .push(unsafe { std::mem::transmute::<Value<'gc>, Value<'static>>(v) });
+            }
+            (
+                rt.scope.replace(scope_static),
+                std::mem::replace(&mut rt.objects, objects),
+                std::mem::replace(&mut rt.mc, mc.cast::<Mutation<'static>>()),
+                std::mem::replace(&mut rt.activation, act_ptr),
+                rt.deopt.take(),
+                std::mem::take(&mut rt.bad),
+                rt.error.take(),
+                std::mem::take(&mut rt.call_args),
+            )
+        });
+        let result = backend
+            .and_then(|backend| unsafe { &*backend }.call(handle, &args[..params.len() + 1]));
+        (result, previous)
+    };
+    let (result, previous) = if makes_calls {
+        let stack = activation.context.avm2.stack;
+        let frame = stack.get_frame_for_method(method);
+        let caller_dxns = activation.default_xml_namespace();
+        let mut own = Activation::from_nothing(activation.context);
+        if own
+            .init_from_method(
+                method,
+                scope,
+                receiver,
+                arguments,
+                frame,
+                bound_superclass,
+                callee,
+                caller_dxns,
+            )
+            .is_err()
+        {
+            own.cleanup();
+            return Ok(JitOutcome::NotHandled);
+        }
+        own.context.avm2.push_call(own.gc(), method);
+        let ptr = &mut own as *mut Activation<'_, 'gc> as *mut ();
+        let out = run(ptr, objects, &mut args);
+        own.context.avm2.pop_call(own.gc());
+        own.cleanup();
+        out
+    } else {
+        let ptr = activation as *mut Activation<'_, 'gc> as *mut ();
+        run(ptr, objects, &mut args)
+    };
     let (objects, deopt, bad, error) = with_runtime(|rt| {
-        let objects = std::mem::replace(&mut rt.objects, previous.0);
-        rt.mc = previous.1;
-        rt.activation = previous.2;
-        let deopt = std::mem::replace(&mut rt.deopt, previous.3);
-        let bad = std::mem::replace(&mut rt.bad, previous.4);
-        let error = std::mem::replace(&mut rt.error, previous.5);
-        rt.call_args = previous.6;
+        rt.scope = previous.0;
+        rt.depth -= 1;
+        let objects = std::mem::replace(&mut rt.objects, previous.1);
+        rt.mc = previous.2;
+        rt.activation = previous.3;
+        let deopt = std::mem::replace(&mut rt.deopt, previous.4);
+        let bad = std::mem::replace(&mut rt.bad, previous.5);
+        let error = std::mem::replace(&mut rt.error, previous.6);
+        rt.call_args = previous.7;
         (objects, deopt, bad, error)
     });
+    let finish = |objects: Vec<Entry>| {
+        with_runtime(|rt| {
+            rt.spare = objects;
+            if rt.depth == 0 {
+                rt.values.clear();
+            }
+        })
+    };
     if bad {
+        tracing::debug!("su-jit: bad result, disabling {}", method_name(method));
         method.set_jit_state(JitState::Failed);
     }
     if let Some(error) = error {
-        with_runtime(|rt| rt.spare = objects);
+        finish(objects);
         let error = unsafe { std::mem::transmute::<Error<'static>, Error<'gc>>(error) };
         return Err(error);
     }
     let Some(result) = result else {
+        finish(objects);
+        tracing::debug!("su-jit: call failed, disabling {}", method_name(method));
         method.set_jit_state(JitState::Failed);
         return Ok(JitOutcome::NotHandled);
     };
@@ -613,15 +1348,17 @@ pub fn try_exec<'gc>(
         let num_locals = method.body().map(|b| b.num_locals as usize).unwrap_or(0);
         let mut locals = Vec::with_capacity(num_locals);
         let mut stack = Vec::new();
-        for (i, (kind, v)) in values.into_iter().enumerate() {
-            let value = to_value(&objects, kind, v);
-            if i < num_locals {
-                locals.push(value);
-            } else {
-                stack.push(value);
+        with_runtime(|rt| {
+            for (i, (kind, v)) in values.into_iter().enumerate() {
+                let value = to_value(&objects, &rt.values, kind, v);
+                if i < num_locals {
+                    locals.push(value);
+                } else {
+                    stack.push(value);
+                }
             }
-        }
-        with_runtime(|rt| rt.spare = objects);
+        });
+        finish(objects);
         return Ok(JitOutcome::Resume {
             ip: ip as usize,
             locals,
@@ -633,9 +1370,10 @@ pub fn try_exec<'gc>(
         RetKind::Void => Value::Undefined,
         RetKind::Num => Value::Number(result),
         RetKind::Bool => Value::Bool(result != 0.0),
-        RetKind::Obj => to_value(&objects, 2, result),
+        RetKind::Obj => with_runtime(|rt| to_value(&objects, &rt.values, 2, result)),
+        RetKind::Any => with_runtime(|rt| to_value(&objects, &rt.values, 5, result)),
     };
-    with_runtime(|rt| rt.spare = objects);
+    finish(objects);
     if ret_kind == RetKind::Void {
         return Ok(JitOutcome::Done(value));
     }
@@ -662,6 +1400,7 @@ enum Ty<'gc> {
     Const(u16),
     Null,
     Undef,
+    Any,
     Mixed,
 }
 
@@ -678,6 +1417,7 @@ impl Ty<'_> {
             Ty::Bool => Some(1),
             Ty::Obj(_) | Ty::Null | Ty::Const(_) => Some(2),
             Ty::Undef => Some(3),
+            Ty::Any => Some(5),
             Ty::Mixed => None,
         }
     }
@@ -687,6 +1427,20 @@ fn join<'gc>(a: Ty<'gc>, b: Ty<'gc>) -> Ty<'gc> {
     match (a, b) {
         _ if a == b => a,
         (Ty::Obj(c), Ty::Null) | (Ty::Null, Ty::Obj(c)) => Ty::Obj(c),
+        (Ty::Obj(x), Ty::Obj(y)) => {
+            let mut c = Some(x);
+            while let Some(k) = c {
+                if y.has_class_in_chain(k) {
+                    return if k.super_class().is_some() {
+                        Ty::Obj(k)
+                    } else {
+                        Ty::Mixed
+                    };
+                }
+                c = k.super_class();
+            }
+            Ty::Mixed
+        }
         _ => Ty::Mixed,
     }
 }
@@ -698,6 +1452,7 @@ enum SlotKind<'gc> {
     Uint,
     Bool,
     Obj(Class<'gc>),
+    Any,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -710,7 +1465,9 @@ struct Analysis<'gc> {
     entry: Vec<Option<St<'gc>>>,
     slots: Vec<Option<SlotKind<'gc>>>,
     calls: Vec<Option<u32>>,
+    generic: Vec<bool>,
     consts: Vec<Object<'gc>>,
+    frame: bool,
     block_starts: Vec<usize>,
     ret: Option<RetKind>,
 }
@@ -727,7 +1484,9 @@ fn slot_kind<'gc>(
         _ => return None,
     };
     let mut pc = vtable.slot_class(slot)?;
-    let slot_class = pc.get_class(activation).ok()??;
+    let Some(slot_class) = pc.get_class(activation).ok()? else {
+        return Some(SlotKind::Any);
+    };
     match num_kind(activation, Some(slot_class)) {
         Some(NumKind::Number) => return Some(SlotKind::Number),
         Some(NumKind::Int) => return Some(SlotKind::Int),
@@ -740,7 +1499,7 @@ fn slot_kind<'gc>(
     if is_object_class(activation, slot_class) {
         Some(SlotKind::Obj(slot_class))
     } else {
-        None
+        Some(SlotKind::Any)
     }
 }
 
@@ -781,7 +1540,7 @@ pub fn helper_native(id: u32) -> f64 {
     let prepared = with_runtime(|rt| {
         let args: Vec<Value<'static>> = std::mem::take(&mut rt.call_args)
             .iter()
-            .map(|&(kind, v)| to_value(&rt.objects, kind, v))
+            .map(|&(kind, v)| to_value(&rt.objects, &rt.values, kind, v))
             .collect();
         (!rt.activation.is_null()).then_some((args, rt.activation))
     });
@@ -825,6 +1584,7 @@ fn read_ty(kind: SlotKind<'_>) -> Ty<'_> {
         SlotKind::Number | SlotKind::Int | SlotKind::Uint => Ty::Num,
         SlotKind::Bool => Ty::Bool,
         SlotKind::Obj(c) => Ty::Obj(c),
+        SlotKind::Any => Ty::Any,
     }
 }
 
@@ -836,6 +1596,7 @@ fn can_write<'gc>(kind: SlotKind<'gc>, value: Ty<'gc>) -> bool {
             Ty::Obj(v) => v.has_class_in_chain(c),
             _ => false,
         },
+        SlotKind::Any => false,
     }
 }
 
@@ -894,8 +1655,55 @@ fn liveness(ops: &[Op<'_>], num_locals: usize) -> Vec<Vec<bool>> {
     live
 }
 
+fn class_id(class: Class<'_>) -> u32 {
+    let class = unsafe { std::mem::transmute::<Class<'_>, Class<'static>>(class) };
+    CLASSES.with(|c| {
+        let mut c = c.borrow_mut();
+        match c.iter().position(|x| *x == class) {
+            Some(i) => i as u32,
+            None => {
+                c.push(class);
+                (c.len() - 1) as u32
+            }
+        }
+    })
+}
+
+fn string_id(atom: crate::string::AvmAtom<'_>) -> u32 {
+    let atom = unsafe {
+        std::mem::transmute::<crate::string::AvmAtom<'_>, crate::string::AvmAtom<'static>>(atom)
+    };
+    STRINGS.with(|m| {
+        let mut m = m.borrow_mut();
+        match m.iter().position(|x| *x == atom) {
+            Some(i) => i as u32,
+            None => {
+                m.push(atom);
+                (m.len() - 1) as u32
+            }
+        }
+    })
+}
+
+fn multiname_id(mn: Gc<'_, Multiname<'_>>) -> u32 {
+    let mn = unsafe {
+        std::mem::transmute::<Gc<'_, Multiname<'_>>, Gc<'static, Multiname<'static>>>(mn)
+    };
+    MULTINAMES.with(|m| {
+        let mut m = m.borrow_mut();
+        match m.iter().position(|x| Gc::ptr_eq(*x, mn)) {
+            Some(i) => i as u32,
+            None => {
+                m.push(mn);
+                (m.len() - 1) as u32
+            }
+        }
+    })
+}
+
 fn analyze<'gc>(
     activation: &mut Activation<'_, 'gc>,
+    scope: Option<ScopeChain<'gc>>,
     ops: &[Op<'gc>],
     init: Vec<Ty<'gc>>,
 ) -> Result<Analysis<'gc>, String> {
@@ -904,7 +1712,9 @@ fn analyze<'gc>(
     let mut entry: Vec<Option<St<'gc>>> = vec![None; n];
     let mut slots: Vec<Option<SlotKind<'gc>>> = vec![None; n];
     let mut calls: Vec<Option<u32>> = vec![None; n];
+    let mut generic: Vec<bool> = vec![false; n];
     let mut consts: Vec<Object<'gc>> = Vec::new();
+    let mut frame = false;
     let mut leaders = vec![false; n + 1];
     let mut ret: Option<RetKind> = None;
     leaders[0] = true;
@@ -940,11 +1750,50 @@ fn analyze<'gc>(
             };
         }
         let local_ok = |index: u32| (index as usize) < num_locals;
+        let top_numeric = |n: usize| {
+            st.stack.len() >= n && st.stack[st.stack.len() - n..].iter().all(|t| t.numeric())
+        };
+        let generic_now = match op {
+            Op::Modulo => true,
+            Op::Subtract { .. }
+            | Op::Multiply
+            | Op::Divide
+            | Op::LessThan
+            | Op::LessEquals
+            | Op::GreaterThan
+            | Op::GreaterEquals => !top_numeric(2),
+            Op::Negate | Op::Increment | Op::Decrement => !top_numeric(1),
+            _ => false,
+        };
+        macro_rules! generic_op {
+            () => {{
+                let (pops, rk) = generic_effect(op).ok_or_else(|| fail(ip, op, "unsupported"))?;
+                need!(st.stack.len() >= pops, "underflow");
+                for _ in 0..pops {
+                    let t = pop!();
+                    need!(t.kind().is_some(), "generic operand");
+                }
+                calls[ip] = Some(generic_site(*op));
+                generic[ip] = true;
+                frame = true;
+                match rk {
+                    0 => st.stack.push(Ty::Num),
+                    1 => st.stack.push(Ty::Bool),
+                    5 => st.stack.push(Ty::Any),
+                    _ => {}
+                }
+            }};
+        }
         match op {
+            _ if generic_now => generic_op!(),
             Op::PushDouble { .. } | Op::PushInt { .. } | Op::PushUint { .. } => {
                 st.stack.push(Ty::Num)
             }
             Op::PushTrue | Op::PushFalse => st.stack.push(Ty::Bool),
+            Op::PushString { string } => {
+                calls[ip] = Some(string_id(*string));
+                st.stack.push(Ty::Any);
+            }
             Op::PushNull => st.stack.push(Ty::Null),
             Op::GetLocal { index } => {
                 need!(local_ok(*index), "local");
@@ -1002,7 +1851,9 @@ fn analyze<'gc>(
                     k = SlotKind::Int;
                 }
                 if !can_write(k, v) {
-                    return Err(fail(ip, op, &format!("slot write type {v:?}")));
+                    need!(v.kind().is_some(), "slot write type");
+                    k = SlotKind::Any;
+                    frame = true;
                 }
                 slots[ip] = Some(k);
             }
@@ -1011,47 +1862,100 @@ fn analyze<'gc>(
                 num_args,
                 push_return_value,
             } => {
-                let mut arg_tys = Vec::new();
                 for _ in 0..*num_args {
                     let t = pop!();
                     need!(t.kind().is_some(), "arg type");
-                    arg_tys.push(t);
                 }
                 let r = pop!();
-                let Ty::Obj(class) = r else {
-                    return Err(fail(ip, op, "call receiver"));
+                let vtable = match r {
+                    Ty::Obj(class) => Some(class.vtable()),
+                    Ty::Const(i) => Some(consts[i as usize].vtable()),
+                    Ty::Any => None,
+                    _ => return Err(fail(ip, op, "call receiver")),
                 };
-                let callee = class
-                    .vtable()
-                    .get_method(*index)
-                    .ok_or_else(|| fail(ip, op, "no method"))?;
-                callee
-                    .resolve_info(activation)
-                    .map_err(|_| fail(ip, op, "resolve"))?;
-                let (ret_ty, code) = match callee.resolved_return_type() {
-                    Some(c) if c.is_builtin_void() => (Ty::Undef, 3),
-                    Some(c) => match num_kind(activation, Some(c)) {
-                        Some(_) => (Ty::Num, 0),
-                        None if c == activation.avm2().class_defs().boolean => (Ty::Bool, 1),
-                        None if is_object_class(activation, c) => (Ty::Obj(c), 2),
-                        None => {
-                            if *push_return_value {
-                                return Err(fail(ip, op, "return class"));
-                            }
-                            (Ty::Undef, 3)
-                        }
-                    },
+                let (ret_ty, code) = match vtable {
                     None => {
-                        if *push_return_value {
-                            return Err(fail(ip, op, "untyped return"));
+                        frame = true;
+                        (Ty::Any, 4 | (5 << 4))
+                    }
+                    Some(vtable) => {
+                        let callee = vtable
+                            .get_method(*index)
+                            .ok_or_else(|| fail(ip, op, "no method"))?;
+                        callee
+                            .resolve_info(activation)
+                            .map_err(|_| fail(ip, op, "resolve"))?;
+                        match callee.resolved_return_type() {
+                            Some(c) if c.is_builtin_void() => (Ty::Undef, 3),
+                            Some(c) => match num_kind(activation, Some(c)) {
+                                Some(_) => (Ty::Num, 0),
+                                None if c == activation.avm2().class_defs().boolean => {
+                                    (Ty::Bool, 1)
+                                }
+                                None if is_object_class(activation, c) => (Ty::Obj(c), 2),
+                                None => (Ty::Any, 4),
+                            },
+                            None => (Ty::Any, 4),
                         }
-                        (Ty::Undef, 3)
                     }
                 };
                 calls[ip] = Some(code);
                 if *push_return_value {
                     st.stack.push(ret_ty);
                 }
+            }
+            Op::CallProperty {
+                multiname,
+                num_args,
+            }
+            | Op::CallPropVoid {
+                multiname,
+                num_args,
+            } => {
+                need!(!multiname.has_lazy_component(), "lazy name");
+                for _ in 0..*num_args {
+                    let t = pop!();
+                    need!(t.kind().is_some(), "arg type");
+                }
+                let r = pop!();
+                need!(r.kind().is_some() && r != Ty::Undef, "receiver type");
+                calls[ip] = Some(multiname_id(*multiname));
+                frame = true;
+                if matches!(op, Op::CallProperty { .. }) {
+                    st.stack.push(Ty::Any);
+                }
+            }
+            Op::GetPropertyStatic { multiname } => {
+                need!(!multiname.has_lazy_component(), "lazy name");
+                let r = pop!();
+                need!(r.kind().is_some() && r != Ty::Undef, "receiver type");
+                calls[ip] = Some(multiname_id(*multiname));
+                frame = true;
+                st.stack.push(Ty::Any);
+            }
+            Op::SetPropertyStatic { multiname } => {
+                need!(!multiname.has_lazy_component(), "lazy name");
+                let v = pop!();
+                let r = pop!();
+                need!(v.kind().is_some(), "value type");
+                need!(r.kind().is_some() && r != Ty::Undef, "receiver type");
+                calls[ip] = Some(multiname_id(*multiname));
+                frame = true;
+            }
+            Op::GetOuterScope { index } => {
+                let object = scope
+                    .and_then(|s| s.get(*index))
+                    .and_then(|s| s.values().as_object())
+                    .ok_or_else(|| fail(ip, op, "outer scope"))?;
+                let i = match consts.iter().position(|c| Object::ptr_eq(*c, object)) {
+                    Some(i) => i,
+                    None => {
+                        consts.push(object);
+                        consts.len() - 1
+                    }
+                };
+                calls[ip] = Some(i as u32);
+                st.stack.push(Ty::Const(i as u16));
             }
             Op::GetScriptGlobals { script } => {
                 let globals = script
@@ -1072,16 +1976,29 @@ fn analyze<'gc>(
                 num_args,
                 push_return_value,
             } => {
-                let id = native_id(*method).ok_or_else(|| fail(ip, op, "unknown native"))?;
-                for _ in 0..*num_args {
+                let n = *num_args as usize;
+                need!(st.stack.len() > n, "underflow");
+                let known = native_id(*method)
+                    .filter(|_| st.stack[st.stack.len() - n..].iter().all(|t| t.numeric()));
+                for _ in 0..n {
                     let t = pop!();
-                    need!(t.numeric(), "native arg");
+                    need!(t.kind().is_some(), "native arg");
                 }
                 let r = pop!();
                 need!(r.kind().is_some(), "native receiver");
-                calls[ip] = Some(id);
+                let ret = match known {
+                    Some(id) => {
+                        calls[ip] = Some(id);
+                        Ty::Num
+                    }
+                    None => {
+                        calls[ip] = Some(GENERIC_NATIVE | native_site(*method));
+                        frame = true;
+                        Ty::Any
+                    }
+                };
                 if *push_return_value {
-                    st.stack.push(Ty::Num);
+                    st.stack.push(ret);
                 }
             }
             Op::Pop => {
@@ -1099,13 +2016,20 @@ fn analyze<'gc>(
             Op::Nop | Op::Debug { .. } | Op::DebugLine { .. } | Op::DebugFile { .. } => {}
             Op::Coerce { class } => {
                 let t = pop!();
-                let ok = match t {
-                    Ty::Null => is_object_class(activation, *class),
-                    Ty::Obj(c) => c.has_class_in_chain(*class),
-                    _ => false,
-                };
-                need!(ok, "coerce");
-                st.stack.push(t);
+                if t == Ty::Any {
+                    need!(is_object_class(activation, *class), "coerce any");
+                    calls[ip] = Some(class_id(*class));
+                    frame = true;
+                    st.stack.push(Ty::Obj(*class));
+                } else {
+                    let ok = match t {
+                        Ty::Null => is_object_class(activation, *class),
+                        Ty::Obj(c) => c.has_class_in_chain(*class),
+                        _ => false,
+                    };
+                    need!(ok, "coerce");
+                    st.stack.push(t);
+                }
             }
             Op::Equals | Op::StrictEquals => {
                 let b = pop!();
@@ -1114,7 +2038,15 @@ fn analyze<'gc>(
                     && b.objectish()
                     && identity_comparable(activation, a)
                     && identity_comparable(activation, b);
-                need!((a == Ty::Num && b == Ty::Num) || objects_ok, "equals type");
+                let any_ok =
+                    (a == Ty::Any || b == Ty::Any) && a.kind().is_some() && b.kind().is_some();
+                if any_ok && matches!(op, Op::Equals) {
+                    frame = true;
+                }
+                need!(
+                    (a == Ty::Num && b == Ty::Num) || objects_ok || any_ok,
+                    "equals type"
+                );
                 st.stack.push(Ty::Bool);
             }
             Op::LessThan | Op::LessEquals | Op::GreaterThan | Op::GreaterEquals => {
@@ -1125,12 +2057,12 @@ fn analyze<'gc>(
             }
             Op::Not => {
                 let t = pop!();
-                need!(t.numeric() || t.objectish(), "not type");
+                need!(t.numeric() || t.objectish() || t == Ty::Any, "not type");
                 st.stack.push(Ty::Bool);
             }
             Op::IfTrue { offset } | Op::IfFalse { offset } => {
                 let t = pop!();
-                need!(t.numeric() || t.objectish(), "branch type");
+                need!(t.numeric() || t.objectish() || t == Ty::Any, "branch type");
                 succ.push(*offset);
             }
             Op::Jump { offset } => {
@@ -1148,6 +2080,7 @@ fn analyze<'gc>(
                     Ty::Num => RetKind::Num,
                     Ty::Bool => RetKind::Bool,
                     Ty::Obj(_) | Ty::Null => RetKind::Obj,
+                    Ty::Any => RetKind::Any,
                     _ => return Err(fail(ip, op, "return type")),
                 };
                 need!(ret.is_none() || ret == Some(k), "return kinds");
@@ -1163,9 +2096,31 @@ fn analyze<'gc>(
                 ret = Some(RetKind::Void);
                 falls = false;
             }
+            Op::CoerceSwapPop { class } => {
+                let t = pop!();
+                pop!();
+                if t == Ty::Any {
+                    need!(is_object_class(activation, *class), "coerce any");
+                    calls[ip] = Some(class_id(*class));
+                    frame = true;
+                    st.stack.push(Ty::Obj(*class));
+                } else {
+                    let ok = match t {
+                        Ty::Null => is_object_class(activation, *class),
+                        Ty::Obj(c) => c.has_class_in_chain(*class),
+                        _ => false,
+                    };
+                    need!(ok, "coerce");
+                    st.stack.push(t);
+                }
+            }
             Op::CoerceD | Op::CoerceI | Op::CoerceU => {
                 let t = pop!();
-                need!(t.numeric(), "coerce num");
+                if t == Ty::Any {
+                    frame = true;
+                } else {
+                    need!(t.numeric(), "coerce num");
+                }
                 st.stack.push(Ty::Num);
             }
             Op::CoerceDSwapPop | Op::CoerceISwapPop | Op::CoerceUSwapPop => {
@@ -1189,8 +2144,17 @@ fn analyze<'gc>(
             | Op::URShift => {
                 let b = pop!();
                 let a = pop!();
-                need!(a.numeric() && b.numeric(), "arith type");
-                st.stack.push(Ty::Num);
+                if matches!(op, Op::Add { .. })
+                    && !(a.numeric() && b.numeric())
+                    && a.kind().is_some()
+                    && b.kind().is_some()
+                {
+                    frame = true;
+                    st.stack.push(Ty::Any);
+                } else {
+                    need!(a.numeric() && b.numeric(), "arith type");
+                    st.stack.push(Ty::Num);
+                }
             }
             Op::Negate
             | Op::NegateI
@@ -1203,7 +2167,15 @@ fn analyze<'gc>(
                 need!(t.numeric(), "unary type");
                 st.stack.push(Ty::Num);
             }
-            _ => return Err(fail(ip, op, "unsupported")),
+            Op::CoerceB => {
+                let t = pop!();
+                need!(
+                    t.numeric() || t.objectish() || t == Ty::Any,
+                    "coerce b type"
+                );
+                st.stack.push(Ty::Bool);
+            }
+            _ => generic_op!(),
         }
         if !succ.is_empty() || !falls {
             leaders[ip + 1] = true;
@@ -1261,7 +2233,9 @@ fn analyze<'gc>(
         entry,
         slots,
         calls,
+        generic,
         consts,
+        frame,
         block_starts,
         ret,
     })
@@ -1376,7 +2350,27 @@ const F_ARG: u32 = 5;
 const F_CALL: u32 = 6;
 const F_STATUS: u32 = 7;
 const F_NATIVE: u32 = 8;
-const F_TOI32: u32 = 9;
+const F_GET_ANY: u32 = 9;
+const F_SET_COERCE: u32 = 10;
+const F_ANY_OP: u32 = 11;
+const F_COERCE: u32 = 12;
+const F_CALL_PROP: u32 = 13;
+const F_GET_PROP: u32 = 14;
+const F_SET_PROP: u32 = 15;
+const F_EQUALS: u32 = 16;
+const F_OUTER: u32 = 17;
+const F_ADD: u32 = 18;
+const F_PUSH_STRING: u32 = 19;
+const F_EXEC: u32 = 20;
+const F_NATIVE_ANY: u32 = 21;
+const F_RESOLVE: u32 = 22;
+const F_PENDING: u32 = 23;
+const F_FINISH: u32 = 24;
+const F_PUSH_FRAME: u32 = 25;
+const F_POP_FRAME: u32 = 26;
+const F_TOI32: u32 = 27;
+const FIXED_TYPES: u32 = 15;
+const GENERIC_NATIVE: u32 = 0x4000_0000;
 
 struct Layout {
     slot_base: u32,
@@ -1460,6 +2454,50 @@ fn emit_tag_test(c: &mut Code, m: &MemLayout, addr: u32, base: u32, int: bool) {
     }
 }
 
+fn emit_inline_bool_load(c: &mut Code, m: &MemLayout, recv: u32, slot: u32, addr: u32) {
+    let base = slot * m.value_size;
+    emit_slots_addr(c, m, recv, addr);
+    for (i, &(off, tag)) in m.bool_tags.iter().enumerate() {
+        c.get(addr)
+            .op(0x2d)
+            .u32(0)
+            .u32(base + off)
+            .i32c(tag as i32)
+            .op(0x46);
+        if i > 0 {
+            c.op(0x71);
+        }
+    }
+    c.op(0x04).op(F64);
+    c.get(addr).op(0x2d).u32(0).u32(base + m.bool_off).op(0xb8);
+    c.op(0x05);
+    c.get(recv).i32c(slot as i32).op(0x10).u32(F_GET_NUM);
+    c.op(0x0b);
+}
+
+fn emit_inline_bool_store(
+    c: &mut Code,
+    m: &MemLayout,
+    recv: u32,
+    slot: u32,
+    addr: u32,
+    value: u32,
+    from_bool: bool,
+) {
+    let base = slot * m.value_size;
+    emit_slots_addr(c, m, recv, addr);
+    c.get(addr);
+    if from_bool {
+        c.get(value).f64c(0.0).op(0x62);
+    } else {
+        c.truthy(value);
+    }
+    c.op(0x3a).u32(0).u32(base + m.bool_off);
+    for &(off, tag) in &m.bool_tags {
+        c.get(addr).i32c(tag as i32).op(0x3a).u32(0).u32(base + off);
+    }
+}
+
 fn emit_inline_num_load(c: &mut Code, m: &MemLayout, recv: u32, slot: u32, addr: u32) {
     let base = slot * m.value_size;
     emit_slots_addr(c, m, recv, addr);
@@ -1503,8 +2541,21 @@ fn emit_inline_store(
     }
 }
 
+fn emit_status(c: &mut Code) {
+    c.op(0x10).u32(F_STATUS).op(0x04).op(0x40);
+    c.f64c(0.0).op(0x0f);
+    c.op(0x0b);
+}
+
 fn emit_truthy(c: &mut Code, local: u32, ty: Ty<'_>) -> Option<()> {
-    if ty.objectish() {
+    if ty == Ty::Any {
+        c.i32c(0)
+            .get(local)
+            .op(0x10)
+            .u32(F_ANY_OP)
+            .f64c(0.0)
+            .op(0x62);
+    } else if ty.objectish() {
         c.get(local).f64c(0.0).op(0x66);
     } else if ty.numeric() {
         c.truthy(local);
@@ -1576,7 +2627,10 @@ fn vn_effect(op: &Op<'_>) -> (usize, usize) {
         | Op::PushUint { .. }
         | Op::PushTrue
         | Op::PushFalse
-        | Op::PushNull => (0, 1),
+        | Op::PushNull
+        | Op::PushString { .. }
+        | Op::GetOuterScope { .. }
+        | Op::GetScriptGlobals { .. } => (0, 1),
         Op::Pop | Op::IfTrue { .. } | Op::IfFalse { .. } | Op::PopJump { .. } => (1, 0),
         Op::ReturnValue { .. } => (1, 0),
         Op::Add { .. }
@@ -1622,6 +2676,7 @@ fn generate(
     num_locals: u32,
     max_stack: u32,
     mem: Option<&MemLayout>,
+    movie: usize,
 ) -> Option<Vec<u8>> {
     let wasm_params = num_params + 1;
     let extra_locals = num_locals - wasm_params;
@@ -1633,7 +2688,16 @@ fn generate(
     let pc = l.pc;
     let budget = l.budget;
     let addr = budget + 1;
-    let temp_base = budget + 2;
+    let addr2 = budget + 2;
+    let temp_base = budget + 3;
+    let direct_calls = mem.is_some()
+        && BACKEND.with(|b| {
+            b.borrow()
+                .as_ref()
+                .is_some_and(|b| b.supports_direct_calls())
+        });
+    let mut direct_sites = 0u32;
+    let mut call_types: Vec<u32> = Vec::new();
     let nblocks = an.block_starts.len() as u32;
     let mut block_of = vec![0u32; ops.len()];
     for (b, &start) in an.block_starts.iter().enumerate() {
@@ -1701,6 +2765,31 @@ fn generate(
             }
             let slot = |k: usize| l.slot(k);
             let op = &ops[ip];
+            if an.generic[ip] {
+                let site = an.calls[ip]?;
+                let (pops, rk) = generic_effect(op)?;
+                let base = d - pops;
+                for k in 0..pops {
+                    let t = st.stack[base + k];
+                    c.i32c(t.kind()? as i32)
+                        .get(slot(base + k))
+                        .op(0x10)
+                        .u32(F_ARG);
+                }
+                c.i32c(site as i32).i32c(rk as i32).op(0x10).u32(F_EXEC);
+                if rk != 3 {
+                    c.set(slot(base));
+                } else {
+                    c.op(0x1a);
+                }
+                emit_status(&mut c);
+                vc.loads.clear();
+                vc.pop(pops);
+                if rk != 3 {
+                    vc.push_fresh(1);
+                }
+                continue;
+            }
             match op {
                 Op::PushDouble { value } => {
                     c.f64c(*value).set(slot(d));
@@ -1720,13 +2809,73 @@ fn generate(
                 Op::PushNull => {
                     c.f64c(-1.0).set(slot(d));
                 }
+                Op::PushString { .. } => {
+                    let id = an.calls[ip]?;
+                    c.i32c(id as i32).op(0x10).u32(F_PUSH_STRING).set(slot(d));
+                    emit_sentinel_check(&mut c, &l, ip, st, slot(d))?;
+                }
+                Op::Add { .. } if !(st.stack[d - 1].numeric() && st.stack[d - 2].numeric()) => {
+                    c.i32c(st.stack[d - 2].kind()? as i32)
+                        .get(slot(d - 2))
+                        .i32c(st.stack[d - 1].kind()? as i32)
+                        .get(slot(d - 1))
+                        .i32c(0)
+                        .op(0x10)
+                        .u32(F_ADD)
+                        .set(slot(d - 2));
+                    emit_status(&mut c);
+                }
                 Op::Pop
                 | Op::Nop
                 | Op::Debug { .. }
                 | Op::DebugLine { .. }
-                | Op::DebugFile { .. }
-                | Op::Coerce { .. }
-                | Op::CoerceD => {}
+                | Op::DebugFile { .. } => {}
+                Op::Coerce { .. } => {
+                    if st.stack[d - 1] == Ty::Any {
+                        let id = an.calls[ip]?;
+                        c.i32c(id as i32)
+                            .get(slot(d - 1))
+                            .op(0x10)
+                            .u32(F_COERCE)
+                            .set(slot(d - 1));
+                        emit_status(&mut c);
+                    }
+                }
+                Op::CoerceD | Op::CoerceI | Op::CoerceU if st.stack[d - 1] == Ty::Any => {
+                    let code = match op {
+                        Op::CoerceD => 1,
+                        Op::CoerceI => 2,
+                        _ => 3,
+                    };
+                    c.i32c(code)
+                        .get(slot(d - 1))
+                        .op(0x10)
+                        .u32(F_ANY_OP)
+                        .set(slot(d - 1));
+                    emit_status(&mut c);
+                }
+                Op::CoerceD => {}
+                Op::CoerceSwapPop { .. } => {
+                    if st.stack[d - 1] == Ty::Any {
+                        let id = an.calls[ip]?;
+                        c.i32c(id as i32)
+                            .get(slot(d - 1))
+                            .op(0x10)
+                            .u32(F_COERCE)
+                            .set(slot(d - 2));
+                        emit_status(&mut c);
+                    } else {
+                        c.get(slot(d - 1)).set(slot(d - 2));
+                    }
+                    let v = *vc.stack.last()?;
+                    vc.pop(2);
+                    vc.stack.push(v);
+                    continue;
+                }
+                Op::CoerceB => {
+                    emit_truthy(&mut c, slot(d - 1), st.stack[d - 1])?;
+                    c.op(0xb8).set(slot(d - 1));
+                }
                 Op::Dup => {
                     c.get(slot(d - 1)).set(slot(d));
                     let v = *vc.stack.last()?;
@@ -1796,13 +2945,17 @@ fn generate(
                         emit_null_check(&mut c, &l, ip, st, recv_local, recv_ty)?;
                         vc.checked.push(recv_vn);
                     }
-                    let f = if matches!(k, SlotKind::Obj(_)) {
-                        F_GET_OBJ
-                    } else {
-                        F_GET_NUM
+                    let f = match k {
+                        SlotKind::Obj(_) => F_GET_OBJ,
+                        SlotKind::Any => F_GET_ANY,
+                        _ => F_GET_NUM,
                     };
                     let t = vc.temp();
                     match mem {
+                        Some(m) if k == SlotKind::Bool => {
+                            emit_inline_bool_load(&mut c, m, recv_local, s, addr);
+                            c.set(temp_base + t);
+                        }
                         Some(m) if f == F_GET_NUM => {
                             emit_inline_num_load(&mut c, m, recv_local, s, addr);
                             c.set(temp_base + t);
@@ -1815,7 +2968,7 @@ fn generate(
                                 .set(temp_base + t);
                         }
                     }
-                    if f == F_GET_OBJ {
+                    if f == F_GET_OBJ || f == F_GET_ANY {
                         emit_sentinel_check(&mut c, &l, ip, st, temp_base + t)?;
                     }
                     c.get(temp_base + t).set(out);
@@ -1835,6 +2988,23 @@ fn generate(
                     }
                     let vt = st.stack[d - 1];
                     if let Some(m) = mem
+                        && k == SlotKind::Bool
+                    {
+                        emit_inline_bool_store(
+                            &mut c,
+                            m,
+                            slot(d - 2),
+                            *index as u32,
+                            addr,
+                            slot(d - 1),
+                            vt == Ty::Bool,
+                        );
+                        let s = *index as u32;
+                        vc.loads.retain(|e| e.1 != s);
+                        vc.pop(2);
+                        continue;
+                    }
+                    if let Some(m) = mem
                         && matches!(k, SlotKind::Number | SlotKind::Int)
                     {
                         emit_inline_store(
@@ -1846,6 +3016,19 @@ fn generate(
                             addr,
                             k == SlotKind::Int,
                         );
+                        let s = *index as u32;
+                        vc.loads.retain(|e| e.1 != s);
+                        vc.pop(2);
+                        continue;
+                    }
+                    if k == SlotKind::Any {
+                        c.get(slot(d - 2))
+                            .i32c(*index as i32)
+                            .get(slot(d - 1))
+                            .i32c(vt.kind()? as i32)
+                            .op(0x10)
+                            .u32(F_SET_COERCE);
+                        emit_status(&mut c);
                         let s = *index as u32;
                         vc.loads.retain(|e| e.1 != s);
                         vc.pop(2);
@@ -1877,6 +3060,7 @@ fn generate(
                             c.get(slot(d - 1)).toi32().op(0xb8);
                             4
                         }
+                        SlotKind::Any => return None,
                     };
                     c.i32c(kind).op(0x10).u32(F_SET);
                     let s = *index as u32;
@@ -1893,9 +3077,110 @@ fn generate(
                     let n = *num_args as usize;
                     let recv = d - 1 - n;
                     let recv_vn = vc.stack[recv];
-                    if !vc.checked.contains(&recv_vn) {
+                    if st.stack[recv] != Ty::Any && !vc.checked.contains(&recv_vn) {
                         emit_null_check(&mut c, &l, ip, st, slot(recv), st.stack[recv])?;
                         vc.checked.push(recv_vn);
+                    }
+                    let direct = match mem {
+                        Some(m)
+                            if direct_calls
+                                && matches!(st.stack[recv], Ty::Obj(_))
+                                && matches!(code, 0 | 1 | 3)
+                                && st.stack[recv + 1..].iter().all(|t| {
+                                    matches!(
+                                        t,
+                                        Ty::Num | Ty::Bool | Ty::Obj(_) | Ty::Null | Ty::Any
+                                    )
+                                }) =>
+                        {
+                            Some(m)
+                        }
+                        _ => None,
+                    };
+                    let mut close_direct = false;
+                    if let Some(m) = direct {
+                        let site = SITES.with(|sites| {
+                            let mut sites = sites.borrow_mut();
+                            sites.push(Site {
+                                args: st.stack[recv + 1..]
+                                    .iter()
+                                    .map(|t| unsafe {
+                                        std::mem::transmute::<Ty<'_>, Ty<'static>>(*t)
+                                    })
+                                    .collect(),
+                                code,
+                                movie,
+                            });
+                            (sites.len() - 1) as i32
+                        });
+                        let g_vt = 2 * direct_sites;
+                        let g_idx = g_vt + 1;
+                        direct_sites += 1;
+                        if !call_types.contains(&(n as u32)) {
+                            call_types.push(n as u32);
+                        }
+                        let type_index =
+                            FIXED_TYPES + call_types.iter().position(|&x| x == n as u32)? as u32;
+                        let t = vc.temp();
+                        c.get(slot(recv))
+                            .op(0xab)
+                            .op(0x28)
+                            .u32(0)
+                            .u32(m.vtable_off)
+                            .set(addr);
+                        c.get(addr).op(0x23).u32(g_vt).op(0x47).op(0x04).op(0x40);
+                        c.get(slot(recv))
+                            .i32c(*index as i32)
+                            .i32c(site)
+                            .op(0x10)
+                            .u32(F_RESOLVE)
+                            .op(0x22)
+                            .u32(addr2)
+                            .op(0x24)
+                            .u32(g_idx);
+                        c.get(addr2).i32c(-2).op(0x47).op(0x04).op(0x40);
+                        c.get(addr).op(0x24).u32(g_vt);
+                        c.op(0x0b);
+                        c.op(0x0b);
+                        c.op(0x23).u32(g_idx).i32c(0).op(0x4e).op(0x04).op(0x40);
+                        c.op(0x23).u32(g_idx).i32c(30).op(0x76).set(addr2);
+                        c.get(addr2).op(0x04).op(0x40);
+                        c.get(slot(recv))
+                            .i32c(*index as i32)
+                            .op(0x10)
+                            .u32(F_PUSH_FRAME)
+                            .op(0x1a);
+                        c.op(0x0b);
+                        c.get(slot(recv));
+                        for k in 0..n {
+                            c.get(slot(recv + 1 + k));
+                        }
+                        c.op(0x23)
+                            .u32(g_idx)
+                            .i32c(0x3fff_ffff)
+                            .op(0x71)
+                            .op(0x11)
+                            .u32(type_index)
+                            .u32(0);
+                        c.set(temp_base + t);
+                        c.get(addr2).op(0x04).op(0x40);
+                        c.op(0x10).u32(F_POP_FRAME).op(0x1a);
+                        emit_status(&mut c);
+                        c.op(0x0b);
+                        c.op(0x10).u32(F_PENDING).op(0x04).op(0x40);
+                        c.get(slot(recv))
+                            .i32c(*index as i32)
+                            .i32c(site)
+                            .op(0x10)
+                            .u32(F_FINISH)
+                            .set(temp_base + t);
+                        emit_status(&mut c);
+                        c.op(0x0b);
+                        if *push_return_value {
+                            c.get(temp_base + t).set(slot(recv));
+                        }
+                        c.op(0x05);
+                        close_direct = true;
                     }
                     for k in 0..n {
                         let t = st.stack[recv + 1 + k];
@@ -1917,12 +3202,83 @@ fn generate(
                     c.op(0x10).u32(F_STATUS).op(0x04).op(0x40);
                     c.f64c(0.0).op(0x0f);
                     c.op(0x0b);
+                    if close_direct {
+                        c.op(0x0b);
+                    }
                     vc.loads.clear();
                     vc.pop(n + 1);
                     if *push_return_value {
                         vc.push_fresh(1);
                     }
                     continue;
+                }
+                Op::CallProperty { num_args, .. } | Op::CallPropVoid { num_args, .. } => {
+                    let mn = an.calls[ip]?;
+                    let n = *num_args as usize;
+                    let recv = d - 1 - n;
+                    for k in 0..n {
+                        let t = st.stack[recv + 1 + k];
+                        c.i32c(t.kind()? as i32)
+                            .get(slot(recv + 1 + k))
+                            .op(0x10)
+                            .u32(F_ARG);
+                    }
+                    c.i32c(st.stack[recv].kind()? as i32)
+                        .get(slot(recv))
+                        .i32c(mn as i32)
+                        .op(0x10)
+                        .u32(F_CALL_PROP);
+                    let push = matches!(op, Op::CallProperty { .. });
+                    if push {
+                        c.set(slot(recv));
+                    } else {
+                        c.op(0x1a);
+                    }
+                    emit_status(&mut c);
+                    vc.loads.clear();
+                    vc.pop(n + 1);
+                    if push {
+                        vc.push_fresh(1);
+                    }
+                    continue;
+                }
+                Op::GetPropertyStatic { .. } => {
+                    let mn = an.calls[ip]?;
+                    c.i32c(st.stack[d - 1].kind()? as i32)
+                        .get(slot(d - 1))
+                        .i32c(mn as i32)
+                        .op(0x10)
+                        .u32(F_GET_PROP)
+                        .set(slot(d - 1));
+                    emit_status(&mut c);
+                    vc.loads.clear();
+                    vc.pop(1);
+                    vc.push_fresh(1);
+                    continue;
+                }
+                Op::SetPropertyStatic { .. } => {
+                    let mn = an.calls[ip]?;
+                    c.i32c(st.stack[d - 2].kind()? as i32)
+                        .get(slot(d - 2))
+                        .i32c(mn as i32)
+                        .i32c(st.stack[d - 1].kind()? as i32)
+                        .get(slot(d - 1))
+                        .op(0x10)
+                        .u32(F_SET_PROP);
+                    emit_status(&mut c);
+                    vc.loads.clear();
+                    vc.pop(2);
+                    continue;
+                }
+                Op::GetOuterScope { index } => {
+                    let i = an.calls[ip]?;
+                    let base = Gc::as_ptr(an.consts.get(i as usize)?.gc_base()) as usize as f64;
+                    c.i32c(*index as i32)
+                        .f64c(base)
+                        .op(0x10)
+                        .u32(F_OUTER)
+                        .set(slot(d));
+                    emit_sentinel_check(&mut c, &l, ip, st, slot(d))?;
                 }
                 Op::GetScriptGlobals { .. } => {
                     let i = an.calls[ip]?;
@@ -1937,6 +3293,31 @@ fn generate(
                     let id = an.calls[ip]?;
                     let n = *num_args as usize;
                     let recv = d - 1 - n;
+                    if id & GENERIC_NATIVE != 0 {
+                        for k in 0..=n {
+                            let t = st.stack[recv + k];
+                            c.i32c(t.kind()? as i32)
+                                .get(slot(recv + k))
+                                .op(0x10)
+                                .u32(F_ARG);
+                        }
+                        c.i32c((id & !GENERIC_NATIVE) as i32)
+                            .i32c(*push_return_value as i32)
+                            .op(0x10)
+                            .u32(F_NATIVE_ANY);
+                        if *push_return_value {
+                            c.set(slot(recv));
+                        } else {
+                            c.op(0x1a);
+                        }
+                        emit_status(&mut c);
+                        vc.loads.clear();
+                        vc.pop(n + 1);
+                        if *push_return_value {
+                            vc.push_fresh(1);
+                        }
+                        continue;
+                    }
                     let inline = natives().get(id as usize)?.1;
                     if inline != 0 && n == 1 {
                         c.get(slot(recv + 1)).op(inline);
@@ -2017,6 +3398,22 @@ fn generate(
                         .op(o)
                         .op(conv)
                         .set(slot(d - 2));
+                }
+                Op::Equals | Op::StrictEquals
+                    if st.stack[d - 1] == Ty::Any || st.stack[d - 2] == Ty::Any =>
+                {
+                    let strict = matches!(op, Op::StrictEquals);
+                    c.i32c(st.stack[d - 2].kind()? as i32)
+                        .get(slot(d - 2))
+                        .i32c(st.stack[d - 1].kind()? as i32)
+                        .get(slot(d - 1))
+                        .i32c(strict as i32)
+                        .op(0x10)
+                        .u32(F_EQUALS)
+                        .set(slot(d - 2));
+                    if !strict {
+                        emit_status(&mut c);
+                    }
                 }
                 Op::LessThan
                 | Op::LessEquals
@@ -2135,7 +3532,7 @@ fn generate(
     if extra_locals + max_stack > 0 {
         body.u32(extra_locals + max_stack).op(F64);
     }
-    body.u32(3).op(I32);
+    body.u32(4).op(I32);
     if vc.max_temp > 0 {
         body.u32(vc.max_temp).op(F64);
     }
@@ -2144,7 +3541,7 @@ fn generate(
 
     let mut module = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
     let mut types = Code { bytes: Vec::new() };
-    types.u32(9);
+    types.u32(FIXED_TYPES + call_types.len() as u32);
     types.op(0x60).u32(1).op(F64).u32(1).op(I32);
     types.op(0x60).u32(wasm_params);
     for _ in 0..wasm_params {
@@ -2158,9 +3555,39 @@ fn generate(
     types.op(0x60).u32(3).op(F64).op(I32).op(I32).u32(1).op(F64);
     types.op(0x60).u32(0).u32(1).op(I32);
     types.op(0x60).u32(1).op(I32).u32(1).op(F64);
+    types.op(0x60).u32(2).op(I32).op(F64).u32(1).op(F64);
+    types.op(0x60).u32(3).op(I32).op(F64).op(I32).u32(1).op(F64);
+    types
+        .op(0x60)
+        .u32(5)
+        .op(I32)
+        .op(F64)
+        .op(I32)
+        .op(I32)
+        .op(F64)
+        .u32(0);
+    types
+        .op(0x60)
+        .u32(5)
+        .op(I32)
+        .op(F64)
+        .op(I32)
+        .op(F64)
+        .op(I32)
+        .u32(1)
+        .op(F64);
+    types.op(0x60).u32(2).op(I32).op(I32).u32(1).op(F64);
+    types.op(0x60).u32(3).op(F64).op(I32).op(I32).u32(1).op(I32);
+    for &n in &call_types {
+        types.op(0x60).u32(n + 1);
+        for _ in 0..=n {
+            types.op(F64);
+        }
+        types.u32(1).op(F64);
+    }
     section(&mut module, 1, &types.bytes);
     let mut imports = Code { bytes: Vec::new() };
-    imports.u32(if mem.is_some() { 10 } else { 9 });
+    imports.u32(27 + mem.is_some() as u32 + direct_calls as u32);
     for (name, ty) in [
         (b'a', 2u32),
         (b'b', 2),
@@ -2171,6 +3598,24 @@ fn generate(
         (b'i', 6),
         (b'j', 7),
         (b'k', 8),
+        (b'l', 2),
+        (b'n', 3),
+        (b'o', 9),
+        (b'p', 9),
+        (b'q', 10),
+        (b'r', 10),
+        (b's', 11),
+        (b'u', 12),
+        (b'v', 9),
+        (b'w', 12),
+        (b'x', 8),
+        (b'y', 13),
+        (b'z', 13),
+        (b'A', 14),
+        (b'B', 7),
+        (b'C', 6),
+        (b'D', 2),
+        (b'E', 7),
     ] {
         imports.u32(1).op(b'h').u32(1).op(name).op(0x00).u32(ty);
     }
@@ -2184,9 +3629,29 @@ fn generate(
             .op(0x00)
             .u32(0);
     }
+    if direct_calls {
+        imports
+            .u32(1)
+            .op(b'h')
+            .u32(1)
+            .op(b't')
+            .op(0x01)
+            .op(0x70)
+            .op(0x00)
+            .u32(0);
+    }
     section(&mut module, 2, &imports.bytes);
     section(&mut module, 3, &[2, 0, 1]);
-    section(&mut module, 7, &[1, 1, b'f', 0x00, 10]);
+    if direct_sites > 0 {
+        let mut globals = Code { bytes: Vec::new() };
+        globals.u32(2 * direct_sites);
+        for _ in 0..direct_sites {
+            globals.op(I32).op(0x01).i32c(0).op(0x0b);
+            globals.op(I32).op(0x01).i32c(-1).op(0x0b);
+        }
+        section(&mut module, 6, &globals.bytes);
+    }
+    section(&mut module, 7, &[1, 1, b'f', 0x00, 28]);
     let helper = toi32_body();
     let mut code = Code { bytes: Vec::new() };
     code.u32(2);
@@ -2198,7 +3663,11 @@ fn generate(
     Some(module)
 }
 
-fn compile<'gc>(method: Method<'gc>, activation: &mut Activation<'_, 'gc>) -> Option<u32> {
+fn compile<'gc>(
+    method: Method<'gc>,
+    scope: ScopeChain<'gc>,
+    activation: &mut Activation<'_, 'gc>,
+) -> Option<u32> {
     let name = || {
         let mut w = crate::string::WString::new();
         crate::avm2::function::display_function(&mut w, method);
@@ -2235,6 +3704,8 @@ fn compile<'gc>(method: Method<'gc>, activation: &mut Activation<'_, 'gc>) -> Op
             Some(_) => Ty::Num,
             None => match param.param_type {
                 Some(class) if is_object_class(activation, class) => Ty::Obj(class),
+                Some(class) if class == activation.avm2().class_defs().object => Ty::Any,
+                None => Ty::Any,
                 _ => return None,
             },
         };
@@ -2244,7 +3715,7 @@ fn compile<'gc>(method: Method<'gc>, activation: &mut Activation<'_, 'gc>) -> Op
         init.push(Ty::Undef);
     }
     let ops = info.parsed_code.as_slice();
-    let an = match analyze(activation, ops, init) {
+    let an = match analyze(activation, Some(scope), ops, init) {
         Ok(an) => an,
         Err(why) => {
             tracing::debug!("su-jit: reject {}: {}", name(), why);
@@ -2252,10 +3723,11 @@ fn compile<'gc>(method: Method<'gc>, activation: &mut Activation<'_, 'gc>) -> Op
         }
     };
     let ret = an.ret?;
-    let makes_calls = ops
-        .iter()
-        .zip(an.calls.iter())
-        .any(|(op, c)| c.is_some() && matches!(op, Op::CallMethod { .. }));
+    let makes_calls = an.frame
+        || ops
+            .iter()
+            .zip(an.calls.iter())
+            .any(|(op, c)| c.is_some() && matches!(op, Op::CallMethod { .. }));
     let max_stack = an
         .entry
         .iter()
@@ -2269,7 +3741,16 @@ fn compile<'gc>(method: Method<'gc>, activation: &mut Activation<'_, 'gc>) -> Op
     } else {
         None
     };
-    let Some(wasm) = generate(ops, &an, num_params, num_locals, max_stack, layout.as_ref()) else {
+    let movie = method.owner_movie().as_ptr() as usize;
+    let Some(wasm) = generate(
+        ops,
+        &an,
+        num_params,
+        num_locals,
+        max_stack,
+        layout.as_ref(),
+        movie,
+    ) else {
         let ip = GEN_IP.with(|g| g.get());
         tracing::debug!(
             "su-jit: reject {}: codegen at ip {} {:?} {:?}",
@@ -2299,6 +3780,61 @@ fn compile<'gc>(method: Method<'gc>, activation: &mut Activation<'_, 'gc>) -> Op
             c.resize(handle as usize + 1, Vec::new());
         }
         c[handle as usize] = an.consts.iter().map(|o| erase(*o)).collect();
+    });
+    GLOBAL_CONSTS.with(|g| {
+        let mut g = g.borrow_mut();
+        for o in &an.consts {
+            let e = Entry::new(*o);
+            if !g.iter().any(|x| x.base == e.base) {
+                g.push(e);
+            }
+        }
+    });
+    let uses_outer = ops.iter().any(|op| matches!(op, Op::GetOuterScope { .. }));
+    let ret_type_ok = match method.resolved_return_type() {
+        None => true,
+        Some(c) => {
+            c.is_builtin_void()
+                || c == activation.avm2().class_defs().number
+                || c == activation.avm2().class_defs().boolean
+        }
+    };
+    let params: Vec<ParamKind> = method
+        .resolved_param_config()
+        .iter()
+        .map(|p| match p.param_type {
+            None => ParamKind::Star,
+            Some(c) if c == activation.avm2().class_defs().number => ParamKind::Number,
+            Some(c) if is_object_class(activation, c) => {
+                ParamKind::Obj(unsafe { std::mem::transmute::<Class<'_>, Class<'static>>(c) })
+            }
+            Some(_) => ParamKind::Other,
+        })
+        .collect();
+    let direct = DirectInfo {
+        needs_frame: makes_calls || an.frame,
+        movie: method.owner_movie().as_ptr() as usize,
+        ok: !uses_outer
+            && ret_type_ok
+            && matches!(ret, RetKind::Void | RetKind::Num | RetKind::Bool),
+        ret,
+        params,
+    };
+    DIRECT.with(|d| {
+        let mut d = d.borrow_mut();
+        if d.len() <= handle as usize {
+            d.resize(
+                handle as usize + 1,
+                DirectInfo {
+                    ok: false,
+                    needs_frame: false,
+                    movie: 0,
+                    ret: RetKind::Void,
+                    params: Vec::new(),
+                },
+            );
+        }
+        d[handle as usize] = direct;
     });
     Some(handle)
 }

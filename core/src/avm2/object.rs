@@ -150,7 +150,7 @@ pub use crate::avm2::object::responder_object::{
 };
 pub use crate::avm2::object::script_object::{
     SLOTS_FIELD_OFFSET, ScriptObject, ScriptObjectData, ScriptObjectHandle, ScriptObjectWeak,
-    ScriptObjectWrapper, get_dynamic_property, scriptobject_allocator,
+    ScriptObjectWrapper, VTABLE_FIELD_OFFSET, get_dynamic_property, scriptobject_allocator,
 };
 pub use crate::avm2::object::security_domain_object::{
     SecurityDomainObject, SecurityDomainObjectWeak,

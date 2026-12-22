@@ -11,4 +11,8 @@ sys 68.75085321954919 40 5.003273745271051 -1.9948156256775933
 sys error 1009 41
 sys thrown boom 42
 fact 3628800 1
+dyn 821 80 x39 40 80 781
+dyn null 1006 80
+dyn throw cb 80
+any eq true true false
 math 249.80509031488174 3.141592653589793 NaN true false false

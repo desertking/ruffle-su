@@ -47,7 +47,83 @@ fn new_backend() -> Box<dyn ruffle_core::JitBackend> {
         .func_wrap("h", "k", |id: i32| -> f64 {
             ruffle_core::helper_native(id as u32)
         })
-        .expect("link k");
+        .expect("link k")
+        .func_wrap("h", "l", |h: f64, s: i32| -> f64 {
+            ruffle_core::helper_get_any(h, s as u32)
+        })
+        .expect("link l")
+        .func_wrap("h", "n", |h: f64, s: i32, v: f64, k: i32| {
+            ruffle_core::helper_set_coerce(h, s as u32, v, k as u32)
+        })
+        .expect("link n")
+        .func_wrap("h", "o", |o: i32, v: f64| -> f64 {
+            ruffle_core::helper_any_op(o as u32, v)
+        })
+        .expect("link o")
+        .func_wrap("h", "p", |c: i32, v: f64| -> f64 {
+            ruffle_core::helper_coerce(c as u32, v)
+        })
+        .expect("link p")
+        .func_wrap("h", "q", |k: i32, r: f64, m: i32| -> f64 {
+            ruffle_core::helper_call_prop(k as u32, r, m as u32)
+        })
+        .expect("link q")
+        .func_wrap("h", "r", |k: i32, r: f64, m: i32| -> f64 {
+            ruffle_core::helper_get_prop(k as u32, r, m as u32)
+        })
+        .expect("link r")
+        .func_wrap("h", "s", |k: i32, r: f64, m: i32, vk: i32, v: f64| {
+            ruffle_core::helper_set_prop(k as u32, r, m as u32, vk as u32, v)
+        })
+        .expect("link s")
+        .func_wrap(
+            "h",
+            "u",
+            |ka: i32, a: f64, kb: i32, b: f64, st: i32| -> f64 {
+                ruffle_core::helper_equals(ka as u32, a, kb as u32, b, st as u32)
+            },
+        )
+        .expect("link u")
+        .func_wrap("h", "v", |i: i32, e: f64| -> f64 {
+            ruffle_core::helper_outer(i as u32, e)
+        })
+        .expect("link v")
+        .func_wrap(
+            "h",
+            "w",
+            |ka: i32, a: f64, kb: i32, b: f64, u: i32| -> f64 {
+                ruffle_core::helper_add(ka as u32, a, kb as u32, b, u as u32)
+            },
+        )
+        .expect("link w")
+        .func_wrap("h", "x", |id: i32| -> f64 {
+            ruffle_core::helper_push_string(id as u32)
+        })
+        .expect("link x")
+        .func_wrap("h", "y", |site: i32, rk: i32| -> f64 {
+            ruffle_core::helper_exec(site as u32, rk as u32)
+        })
+        .expect("link y")
+        .func_wrap("h", "z", |site: i32, push: i32| -> f64 {
+            ruffle_core::helper_native_any(site as u32, push as u32)
+        })
+        .expect("link z")
+        .func_wrap("h", "A", |h: f64, d: i32, s: i32| -> i32 {
+            ruffle_core::helper_resolve(h, d as u32, s as u32)
+        })
+        .expect("link A")
+        .func_wrap("h", "B", || -> i32 { ruffle_core::helper_pending() })
+        .expect("link B")
+        .func_wrap("h", "C", |h: f64, d: i32, s: i32| -> f64 {
+            ruffle_core::helper_finish(h, d as u32, s as u32)
+        })
+        .expect("link C")
+        .func_wrap("h", "D", |h: f64, d: i32| -> f64 {
+            ruffle_core::helper_push_frame(h, d as u32)
+        })
+        .expect("link D")
+        .func_wrap("h", "E", || -> i32 { ruffle_core::helper_pop_frame() })
+        .expect("link E");
     Box::new(WasmiJit {
         engine,
         linker,

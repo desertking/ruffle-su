@@ -16,9 +16,13 @@ extern crate num_derive;
 mod avm1;
 mod avm2;
 pub use avm2::jit::{
-    JitBackend, helper_arg, helper_call, helper_deopt_begin, helper_deopt_val, helper_get_num,
-    helper_get_obj, helper_native, helper_set, helper_status, jit_deopts, jit_stats,
-    set_jit_backend, set_jit_backend_factory,
+    JitBackend, helper_add, helper_any_op, helper_arg, helper_call, helper_call_prop,
+    helper_coerce, helper_deopt_begin, helper_deopt_val, helper_equals, helper_exec, helper_finish,
+    helper_get_any, helper_get_num, helper_get_obj, helper_get_prop, helper_native,
+    helper_native_any, helper_outer, helper_pending, helper_pop_frame, helper_push_frame,
+    helper_push_string, helper_resolve, helper_set, helper_set_coerce, helper_set_prop,
+    helper_status, jit_deopts, jit_layout_debug, jit_stats, set_jit_backend,
+    set_jit_backend_factory, set_jit_frame_direct,
 };
 mod avm_rng;
 mod binary_data;

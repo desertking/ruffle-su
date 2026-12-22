@@ -316,14 +316,21 @@ pub fn exec<'gc>(
                 return Err(make_error_1001(activation, method));
             }
 
-            let resume =
-                match crate::avm2::jit::try_exec(method, receiver, user_arguments, activation)? {
-                    crate::avm2::jit::JitOutcome::Done(value) => return Ok(value),
-                    crate::avm2::jit::JitOutcome::NotHandled => None,
-                    crate::avm2::jit::JitOutcome::Resume { ip, locals, stack } => {
-                        Some((ip, locals, stack))
-                    }
-                };
+            let resume = match crate::avm2::jit::try_exec(
+                method,
+                scope,
+                receiver,
+                user_arguments,
+                bound_superclass,
+                callee,
+                activation,
+            )? {
+                crate::avm2::jit::JitOutcome::Done(value) => return Ok(value),
+                crate::avm2::jit::JitOutcome::NotHandled => None,
+                crate::avm2::jit::JitOutcome::Resume { ip, locals, stack } => {
+                    Some((ip, locals, stack))
+                }
+            };
 
             // We must initialize the stack frame here so the lifetime works out
             let stack = activation.context.avm2.stack;

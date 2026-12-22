@@ -607,6 +607,76 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         self.bound_superclass_object
     }
 
+    pub(crate) fn exec_detached_op(
+        context: &mut UpdateContext<'gc>,
+        outer: ScopeChain<'gc>,
+        op: Op<'gc>,
+        operands: &[Value<'gc>],
+        pushes: bool,
+    ) -> Result<Option<Value<'gc>>, Error<'gc>> {
+        let stack = context.avm2.stack;
+        let frame = stack.get_frame(operands.len() + 2);
+        let mut activation = Activation::from_nothing(context);
+        activation.outer = outer;
+        activation.stack = frame;
+        for value in operands {
+            activation.push_stack(*value);
+        }
+        let result = activation.exec_single_op(&op);
+        let out = match result {
+            Ok(()) if pushes => Ok(Some(activation.pop_stack())),
+            Ok(()) => Ok(None),
+            Err(e) => Err(e),
+        };
+        activation.cleanup();
+        out
+    }
+
+    fn exec_single_op(&mut self, op: &Op<'gc>) -> Result<(), Error<'gc>> {
+        match op {
+            Op::GetPropertyFast { multiname } => self.op_get_property_fast(*multiname),
+            Op::GetPropertySlow { multiname } => self.op_get_property_slow(*multiname),
+            Op::SetPropertyFast { multiname } => self.op_set_property_fast(*multiname),
+            Op::SetPropertySlow { multiname } => self.op_set_property_slow(*multiname),
+            Op::In => self.op_in(),
+            Op::DeleteProperty { multiname } => self.op_delete_property(*multiname),
+            Op::Construct { num_args } => self.op_construct(*num_args),
+            Op::ConstructProp {
+                multiname,
+                num_args,
+            } => self.op_construct_prop(*multiname, *num_args),
+            Op::ConstructSlot { index, num_args } => self.op_construct_slot(*index, *num_args),
+            Op::NewObject { num_args } => self.op_new_object(*num_args),
+            Op::ApplyType { num_types } => self.op_apply_type(*num_types),
+            Op::NewArray { num_args } => self.op_new_array(*num_args),
+            Op::CoerceO => self.op_coerce_o(),
+            Op::CoerceS => self.op_coerce_s(),
+            Op::ConvertO => self.op_convert_o(),
+            Op::ConvertS => self.op_convert_s(),
+            Op::Decrement => self.op_decrement(),
+            Op::Divide => self.op_divide(),
+            Op::Increment => self.op_increment(),
+            Op::Modulo => self.op_modulo(),
+            Op::Multiply => self.op_multiply(),
+            Op::Negate => self.op_negate(),
+            Op::Subtract { .. } => self.op_subtract(),
+            Op::GreaterEquals => self.op_greater_equals(),
+            Op::GreaterThan => self.op_greater_than(),
+            Op::LessEquals => self.op_less_equals(),
+            Op::LessThan => self.op_less_than(),
+            Op::HasNext => self.op_has_next(),
+            Op::NextName => self.op_next_name(),
+            Op::NextValue => self.op_next_value(),
+            Op::IsType { class } => self.op_is_type(*class),
+            Op::IsTypeLate => self.op_is_type_late(),
+            Op::AsType { class } => self.op_as_type(*class),
+            Op::AsTypeLate => self.op_as_type_late(),
+            Op::InstanceOf => self.op_instance_of(),
+            Op::TypeOf => self.op_type_of(),
+            _ => Err("su-jit: unsupported detached op".into()),
+        }
+    }
+
     pub fn run_actions(&mut self, method: Method<'gc>) -> Result<Value<'gc>, Error<'gc>> {
         self.run_actions_from(method, 0)
     }
@@ -2030,6 +2100,18 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         let value2 = self.pop_stack();
         let value1 = self.pop_stack();
 
+        let sum_value = self.add_values(value1, value2)?;
+
+        self.push_stack(sum_value);
+
+        Ok(())
+    }
+
+    pub(crate) fn add_values(
+        &mut self,
+        value1: Value<'gc>,
+        value2: Value<'gc>,
+    ) -> Result<Value<'gc>, Error<'gc>> {
         let sum_value = match (value1, value2) {
             (Value::Integer(n1), Value::Integer(n2)) => {
                 if let Some(res) = n1.checked_add(n2) {
@@ -2084,9 +2166,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             }
         };
 
-        self.push_stack(sum_value);
-
-        Ok(())
+        Ok(sum_value)
     }
 
     fn op_add_i(&mut self) -> Result<(), Error<'gc>> {
