@@ -8,6 +8,7 @@ use wgpu::util::DeviceExt;
 use crate::buffer_builder::BufferBuilder;
 use ruffle_render::backend::{ShapeHandle, ShapeHandleImpl};
 use ruffle_render::bitmap::BitmapSource;
+use ruffle_render::cpu_raster::CpuMesh;
 use ruffle_render::tessellator::{
     Bitmap, Draw as LyonDraw, DrawType as TessDrawType, GRADIENT_LUT_SIZE, Gradient,
 };
@@ -18,6 +19,7 @@ pub struct Mesh {
     pub draws: Vec<Draw>,
     pub vertex_buffer: wgpu::Buffer,
     pub index_buffer: wgpu::Buffer,
+    pub cpu: Option<CpuMesh>,
 }
 
 impl ShapeHandleImpl for Mesh {}
