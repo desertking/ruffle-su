@@ -169,6 +169,8 @@ impl<'gc> ScriptObjectData<'gc> {
     }
 }
 
+pub const SLOTS_FIELD_OFFSET: usize = std::mem::offset_of!(ScriptObjectData<'static>, slots);
+
 #[derive(Clone, Copy)]
 pub struct ScriptObjectWrapper<'gc>(pub Gc<'gc, ScriptObjectData<'gc>>);
 
