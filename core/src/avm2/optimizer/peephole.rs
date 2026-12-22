@@ -177,7 +177,7 @@ pub fn postprocess_peephole<'gc>(ops: &[Cell<Op<'gc>>], jump_targets: &HashSet<u
 
 /// Fuses common op pairs into single ops. This must run after dead store
 /// elimination, which does not know about the fused ops.
-pub fn fuse_peephole(ops: &[Cell<Op<'_>>], jump_targets: &HashSet<usize>) {
+pub fn fuse_peephole(ops: &[Cell<Op<'_>>], jump_targets: &HashSet<usize>, allow_slot_chains: bool) {
     let mut last_op: Option<&Cell<Op<'_>>> = None;
 
     for (i, current_op) in ops.iter().enumerate() {
@@ -186,12 +186,24 @@ pub fn fuse_peephole(ops: &[Cell<Op<'_>>], jump_targets: &HashSet<usize>) {
         }
 
         if let Some(last_op) = last_op
-            && let (Op::GetLocal { index: local }, Op::GetSlot { index: slot }) =
-                (last_op.get(), current_op.get())
-            && let Ok(slot) = u32::try_from(slot)
+            && let Op::GetSlot { index } = current_op.get()
+            && let Ok(slot) = u32::try_from(index)
         {
-            last_op.set(Op::Nop);
-            current_op.set(Op::GetLocalSlot { local, slot });
+            let fused = match last_op.get() {
+                Op::GetLocal { index: local } => Some(Op::GetLocalSlot { local, slot }),
+                Op::GetLocalSlot { local, slot: first } if allow_slot_chains => {
+                    Some(Op::GetLocalSlotSlot {
+                        local,
+                        first,
+                        second: slot,
+                    })
+                }
+                _ => None,
+            };
+            if let Some(fused) = fused {
+                last_op.set(Op::Nop);
+                current_op.set(fused);
+            }
         }
 
         if !matches!(current_op.get(), Op::Nop) {
