@@ -1,0 +1,732 @@
+solid bounds (x=7, y=9, w=46, h=42)
+solid 4,7
+0
+0
+0
+0
+solid 5,8
+0
+0
+0
+0
+solid 20,15
+255
+224
+32
+16
+solid 34,26
+255
+128
+64
+128
+solid 33,31
+127
+32
+96
+241
+solid 15,17
+255
+224
+32
+16
+solid 22,40
+159
+26
+139
+157
+solid 30,30
+127
+32
+96
+241
+solid 40,22
+127
+32
+96
+241
+solid 48,48
+0
+0
+0
+0
+solid 10,50
+0
+0
+0
+0
+solid 52,12
+0
+0
+0
+0
+winding bounds (x=2, y=3, w=55, h=51)
+winding 4,7
+0
+0
+0
+0
+winding 5,8
+0
+0
+0
+0
+winding 20,15
+191
+240
+192
+0
+winding 34,26
+0
+0
+0
+0
+winding 33,31
+0
+0
+0
+0
+winding 15,17
+191
+240
+192
+0
+winding 22,40
+0
+0
+0
+0
+winding 30,30
+0
+0
+0
+0
+winding 40,22
+0
+0
+0
+0
+winding 48,48
+0
+0
+0
+0
+winding 10,50
+0
+0
+0
+0
+winding 52,12
+0
+0
+0
+0
+lines bounds (x=2, y=3, w=58, h=56)
+lines 4,7
+0
+0
+0
+0
+lines 5,8
+0
+0
+0
+0
+lines 20,15
+175
+17
+32
+223
+lines 34,26
+153
+17
+32
+223
+lines 33,31
+153
+17
+32
+223
+lines 15,17
+153
+17
+32
+223
+lines 22,40
+0
+0
+0
+0
+lines 30,30
+153
+17
+32
+223
+lines 40,22
+153
+17
+32
+223
+lines 48,48
+0
+0
+0
+0
+lines 10,50
+0
+0
+0
+0
+lines 52,12
+153
+17
+32
+223
+linear bounds (x=1, y=1, w=57, h=57)
+linear 4,7
+255
+255
+0
+0
+linear 5,8
+253
+251
+3
+0
+linear 20,15
+141
+27
+226
+0
+linear 34,26
+232
+0
+44
+210
+linear 33,31
+250
+77
+122
+182
+linear 15,17
+164
+73
+180
+0
+linear 22,40
+0
+0
+0
+0
+linear 30,30
+245
+114
+166
+157
+linear 40,22
+255
+0
+0
+255
+linear 48,48
+142
+118
+183
+149
+linear 10,50
+0
+0
+0
+0
+linear 52,12
+0
+0
+0
+0
+radial bounds (x=1, y=1, w=57, h=57)
+radial 4,7
+0
+0
+0
+0
+radial 5,8
+120
+98
+23
+104
+radial 20,15
+182
+214
+101
+27
+radial 34,26
+12
+0
+0
+21
+radial 33,31
+95
+11
+48
+89
+radial 15,17
+219
+255
+166
+77
+radial 22,40
+0
+0
+0
+0
+radial 30,30
+138
+194
+172
+152
+radial 40,22
+0
+0
+0
+0
+radial 48,48
+255
+183
+200
+247
+radial 10,50
+0
+0
+0
+0
+radial 52,12
+0
+0
+0
+0
+rotated_opaque bounds (x=0, y=0, w=0, h=0)
+rotated_opaque 4,7
+255
+51
+102
+153
+rotated_opaque 5,8
+255
+51
+102
+153
+rotated_opaque 20,15
+255
+51
+102
+153
+rotated_opaque 34,26
+255
+51
+86
+156
+rotated_opaque 33,31
+255
+48
+92
+129
+rotated_opaque 15,17
+255
+51
+102
+153
+rotated_opaque 22,40
+255
+51
+102
+153
+rotated_opaque 30,30
+255
+48
+92
+129
+rotated_opaque 40,22
+255
+139
+49
+86
+rotated_opaque 48,48
+255
+51
+102
+153
+rotated_opaque 10,50
+255
+51
+102
+153
+rotated_opaque 52,12
+255
+51
+102
+153
+nested bounds (x=0, y=0, w=60, h=60)
+nested 4,7
+64
+255
+0
+0
+nested 5,8
+64
+255
+0
+0
+nested 20,15
+216
+225
+31
+15
+nested 34,26
+140
+95
+69
+173
+nested 33,31
+140
+95
+69
+173
+nested 15,17
+216
+225
+31
+15
+nested 22,40
+163
+70
+112
+128
+nested 30,30
+140
+95
+69
+173
+nested 40,22
+64
+255
+0
+0
+nested 48,48
+159
+255
+51
+102
+nested 10,50
+64
+255
+0
+0
+nested 52,12
+64
+255
+0
+0
+tinted_gradient bounds (x=0, y=0, w=60, h=60)
+tinted_gradient 4,7
+32
+0
+255
+0
+tinted_gradient 5,8
+32
+0
+255
+0
+tinted_gradient 20,15
+49
+16
+172
+47
+tinted_gradient 34,26
+132
+69
+125
+52
+tinted_gradient 33,31
+125
+61
+118
+61
+tinted_gradient 15,17
+32
+0
+255
+0
+tinted_gradient 22,40
+83
+61
+154
+40
+tinted_gradient 30,30
+154
+101
+157
+18
+tinted_gradient 40,22
+128
+66
+122
+58
+tinted_gradient 48,48
+52
+0
+172
+20
+tinted_gradient 10,50
+32
+0
+255
+0
+tinted_gradient 52,12
+32
+0
+255
+0
+low bounds (x=8, y=9, w=45, h=42)
+low 4,7
+0
+0
+0
+0
+low 5,8
+0
+0
+0
+0
+low 20,15
+255
+224
+32
+16
+low 34,26
+255
+128
+64
+128
+low 33,31
+127
+32
+96
+241
+low 15,17
+255
+224
+32
+16
+low 22,40
+159
+26
+139
+157
+low 30,30
+127
+32
+96
+241
+low 40,22
+127
+32
+96
+241
+low 48,48
+0
+0
+0
+0
+low 10,50
+0
+0
+0
+0
+low 52,12
+0
+0
+0
+0
+medium bounds (x=2, y=3, w=57, h=56)
+medium 4,7
+0
+0
+0
+0
+medium 5,8
+0
+0
+0
+0
+medium 20,15
+153
+17
+32
+223
+medium 34,26
+153
+17
+32
+223
+medium 33,31
+153
+17
+32
+223
+medium 15,17
+153
+17
+32
+223
+medium 22,40
+0
+0
+0
+0
+medium 30,30
+153
+17
+32
+223
+medium 40,22
+153
+17
+32
+223
+medium 48,48
+0
+0
+0
+0
+medium 10,50
+0
+0
+0
+0
+medium 52,12
+153
+17
+32
+223
+twice bounds (x=0, y=2, w=59, h=56)
+twice 4,7
+0
+0
+0
+0
+twice 5,8
+191
+224
+32
+16
+twice 20,15
+255
+161
+32
+78
+twice 34,26
+255
+120
+62
+135
+twice 33,31
+182
+22
+89
+196
+twice 15,17
+255
+161
+32
+78
+twice 22,40
+159
+26
+139
+157
+twice 30,30
+255
+5
+188
+67
+twice 40,22
+156
+26
+73
+233
+twice 48,48
+0
+0
+0
+0
+twice 10,50
+0
+0
+0
+0
+twice 52,12
+77
+17
+33
+222
+after_gpu bounds (x=3, y=4, w=54, h=50)
+after_gpu 4,7
+19
+228
+27
+0
+after_gpu 5,8
+130
+226
+31
+14
+after_gpu 20,15
+254
+237
+153
+4
+after_gpu 34,26
+253
+127
+62
+127
+after_gpu 33,31
+144
+25
+124
+188
+after_gpu 15,17
+254
+237
+153
+4
+after_gpu 22,40
+157
+23
+138
+156
+after_gpu 30,30
+133
+27
+105
+216
+after_gpu 40,22
+125
+29
+94
+241
+after_gpu 48,48
+0
+0
+0
+0
+after_gpu 10,50
+0
+0
+0
+0
+after_gpu 52,12
+0
+0
+0
+0

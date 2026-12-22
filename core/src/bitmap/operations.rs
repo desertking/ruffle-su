@@ -1961,8 +1961,6 @@ pub fn draw<'gc>(
         render_context.commands.pop_mask();
     }
 
-    let handle = target.bitmap_handle(render_context.gc(), render_context.renderer);
-
     let commands = if blend_mode == BlendMode::Normal {
         render_context.commands
     } else {
@@ -1973,6 +1971,29 @@ pub fn draw<'gc>(
         );
         commands
     };
+
+    if blend_mode == BlendMode::Normal
+        && clip_mat.is_none()
+        && cache_draws.is_empty()
+        && target.can_read(PixelRegion::for_whole_size(target.width(), target.height()))
+    {
+        let mut write = target.sync(context.renderer).borrow_mut(context.gc());
+        let (width, height) = (write.width(), write.height());
+        if let Some(region) = context.renderer.render_offscreen_cpu(
+            &commands,
+            quality,
+            width,
+            height,
+            write.pixels_rgba_mut(),
+        ) {
+            if region.width() > 0 && region.height() > 0 {
+                write.set_cpu_dirty(context.gc(), region);
+            }
+            return Ok(());
+        }
+    }
+
+    let handle = target.bitmap_handle(context.gc(), context.renderer);
 
     let (target, include_dirty_area) = target.overwrite_cpu_pixels_from_gpu(context.gc());
     let mut write = target.borrow_mut(context.gc());
