@@ -6,7 +6,8 @@ mod wasm;
 pub use wasm::{ENTRY_EXPORT, HELPERS, IMPORT_MODULE};
 
 pub use runtime::{
-    helper_deopt_begin, helper_deopt_value, helper_get_number, helper_get_object, helper_set_slot,
+    helper_call_method, helper_call_native, helper_deopt_begin, helper_deopt_value,
+    helper_get_number, helper_get_object, helper_push_arg, helper_set_slot, helper_status,
 };
 
 use crate::avm2::activation::Activation;
@@ -14,10 +15,14 @@ use crate::avm2::class::Class;
 use crate::avm2::error::Error;
 use crate::avm2::function::FunctionArgs;
 use crate::avm2::method::Method;
+use crate::avm2::object::Object;
+use crate::avm2::object::{ClassObject, FunctionObject};
+use crate::avm2::op::Op;
+use crate::avm2::scope::ScopeChain;
 use crate::avm2::value::Value;
 use analysis::{RetKind, Ty, analyze};
 use gc_arena::Mutation;
-use runtime::{Entry, to_value, with_runtime};
+use runtime::{Entry, erase, to_value, with_runtime};
 use std::cell::{Cell, RefCell};
 use swf::avm2::types::MethodFlags as AbcMethodFlags;
 
@@ -36,6 +41,8 @@ thread_local! {
 #[derive(Clone)]
 struct CompiledInfo {
     ret: RetKind,
+    makes_calls: bool,
+    consts: Vec<Object<'static>>,
 }
 
 pub fn set_jit_backend(backend: Option<Box<dyn JitBackend>>) {
@@ -135,8 +142,11 @@ fn is_object_class<'gc>(activation: &mut Activation<'_, 'gc>, class: Class<'gc>)
 
 pub struct Invocation<'a, 'gc> {
     pub method: Method<'gc>,
+    pub scope: ScopeChain<'gc>,
     pub receiver: Value<'gc>,
     pub arguments: FunctionArgs<'a, 'gc>,
+    pub bound_superclass: Option<ClassObject<'gc>>,
+    pub callee: Option<FunctionObject<'gc>>,
 }
 
 pub fn try_exec<'gc>(
@@ -147,6 +157,7 @@ pub fn try_exec<'gc>(
         method,
         receiver,
         arguments,
+        ..
     } = invocation;
     let handle = match method.jit_state() {
         JitState::Failed => return Ok(JitOutcome::NotHandled),
@@ -189,6 +200,7 @@ pub fn try_exec<'gc>(
         return Ok(JitOutcome::NotHandled);
     };
     let ret_kind = info.ret;
+    let makes_calls = info.makes_calls;
     let Value::Object(this) = receiver else {
         return Ok(JitOutcome::NotHandled);
     };
@@ -206,6 +218,7 @@ pub fn try_exec<'gc>(
     objects.clear();
     let this_entry = Entry::new(this);
     objects.push(this_entry);
+    objects.extend(info.consts.iter().map(|o| Entry::new(*o)));
     let mut args = [0.0f64; 9];
     args[0] = this_entry.base;
     for (i, (arg, param)) in arguments.iter().zip(params.iter()).enumerate() {
@@ -246,25 +259,68 @@ pub fn try_exec<'gc>(
             .as_ref()
             .map(|b| b.as_ref() as *const dyn JitBackend)
     });
-    let previous = with_runtime(|rt| {
-        (
-            std::mem::replace(&mut rt.objects, objects),
-            std::mem::replace(&mut rt.mc, mc.cast::<Mutation<'static>>()),
-            rt.deopt.take(),
-            std::mem::take(&mut rt.bad),
-        )
-    });
-    let result =
-        backend.and_then(|backend| unsafe { &*backend }.call(handle, &args[..params.len() + 1]));
-    let (objects, deopt, bad) = with_runtime(|rt| {
+    let run = |act_ptr: *mut (), objects: Vec<Entry>| {
+        let previous = with_runtime(|rt| {
+            (
+                std::mem::replace(&mut rt.objects, objects),
+                std::mem::replace(&mut rt.mc, mc.cast::<Mutation<'static>>()),
+                std::mem::replace(&mut rt.activation, act_ptr),
+                rt.deopt.take(),
+                std::mem::take(&mut rt.bad),
+                rt.error.take(),
+                std::mem::take(&mut rt.call_args),
+            )
+        });
+        let result = backend
+            .and_then(|backend| unsafe { &*backend }.call(handle, &args[..params.len() + 1]));
+        (result, previous)
+    };
+    let (result, previous) = if makes_calls {
+        let stack = activation.context.avm2.stack;
+        let frame = stack.get_frame_for_method(method);
+        let caller_dxns = activation.default_xml_namespace();
+        let mut own = Activation::from_nothing(activation.context);
+        if own
+            .init_from_method(
+                method,
+                invocation.scope,
+                receiver,
+                arguments,
+                frame,
+                invocation.bound_superclass,
+                invocation.callee,
+                caller_dxns,
+            )
+            .is_err()
+        {
+            own.cleanup();
+            return Ok(JitOutcome::NotHandled);
+        }
+        own.context.avm2.push_call(own.gc(), method);
+        let out = run(&mut own as *mut Activation<'_, 'gc> as *mut (), objects);
+        own.context.avm2.pop_call(own.gc());
+        own.cleanup();
+        out
+    } else {
+        run(activation as *mut Activation<'_, 'gc> as *mut (), objects)
+    };
+    let (objects, deopt, bad, error) = with_runtime(|rt| {
         let objects = std::mem::replace(&mut rt.objects, previous.0);
         rt.mc = previous.1;
-        let deopt = std::mem::replace(&mut rt.deopt, previous.2);
-        let bad = std::mem::replace(&mut rt.bad, previous.3);
-        (objects, deopt, bad)
+        rt.activation = previous.2;
+        let deopt = std::mem::replace(&mut rt.deopt, previous.3);
+        let bad = std::mem::replace(&mut rt.bad, previous.4);
+        let error = std::mem::replace(&mut rt.error, previous.5);
+        rt.call_args = previous.6;
+        (objects, deopt, bad, error)
     });
     if bad {
         method.set_jit_state(JitState::Failed);
+    }
+    if let Some(error) = error {
+        with_runtime(|rt| rt.spare = objects);
+        let error = unsafe { std::mem::transmute::<Error<'static>, Error<'gc>>(error) };
+        return Err(error);
     }
     let Some(result) = result else {
         method.set_jit_state(JitState::Failed);
@@ -372,6 +428,10 @@ fn compile<'gc>(method: Method<'gc>, activation: &mut Activation<'_, 'gc>) -> Op
         }
     };
     let ret = an.ret?;
+    let makes_calls = ops
+        .iter()
+        .zip(an.calls.iter())
+        .any(|(op, c)| c.is_some() && matches!(op, Op::CallMethod { .. }));
     let max_stack = an
         .entry
         .iter()
@@ -398,7 +458,11 @@ fn compile<'gc>(method: Method<'gc>, activation: &mut Activation<'_, 'gc>) -> Op
             .and_then(|backend| backend.instantiate(&wasm))
     })?;
     tracing::info!("jit: compiled {} ({} bytes)", name(), wasm.len());
-    let info = CompiledInfo { ret };
+    let info = CompiledInfo {
+        ret,
+        makes_calls,
+        consts: an.consts.iter().map(|o| erase(*o)).collect(),
+    };
     COMPILED.with(|c| {
         let mut c = c.borrow_mut();
         if c.len() <= handle as usize {
