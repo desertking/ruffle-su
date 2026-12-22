@@ -150,6 +150,7 @@ pub struct CommandRenderer<'encoder> {
     needs_stencil: bool,
     chunk_buffers: &'encoder ChunkBuffers,
     current_pipeline: Option<&'encoder wgpu::RenderPipeline>,
+    current_vertex_buffer: Option<wgpu::BufferSlice<'encoder>>,
     current_index_buffer: Option<&'encoder wgpu::Buffer>,
 }
 
@@ -166,6 +167,7 @@ impl<'encoder> CommandRenderer<'encoder> {
             needs_stencil,
             chunk_buffers,
             current_pipeline: None,
+            current_vertex_buffer: None,
             current_index_buffer: None,
         }
     }
@@ -225,14 +227,15 @@ impl<'encoder> CommandRenderer<'encoder> {
         render_pass: &mut wgpu::RenderPass<'encoder>,
         draw_offsets: &'encoder DrawOffsets,
     ) {
-        render_pass.set_vertex_buffer(
-            0,
-            draw_offsets
-                .vertex_buffer
-                .as_ref()
-                .unwrap_or(&self.chunk_buffers.vertex_buffer)
-                .slice(draw_offsets.vertices.clone()),
-        );
+        let vertices = draw_offsets
+            .vertex_buffer
+            .as_ref()
+            .unwrap_or(&self.chunk_buffers.vertex_buffer)
+            .slice(draw_offsets.vertices.clone());
+        if self.current_vertex_buffer != Some(vertices) {
+            render_pass.set_vertex_buffer(0, vertices);
+            self.current_vertex_buffer = Some(vertices);
+        }
 
         if self.current_index_buffer != Some(&draw_offsets.index_buffer) {
             render_pass.set_index_buffer(
