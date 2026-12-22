@@ -134,6 +134,7 @@ pub fn capture_image<R, F: FnOnce(&[u8], u32) -> R>(
     index: Option<wgpu::SubmissionIndex>,
     with_rgba: F,
 ) -> R {
+    let start = web_time::Instant::now();
     let (sender, receiver) = std::sync::mpsc::channel();
     let buffer_slice = buffer.slice(..);
     buffer_slice.map_async(wgpu::MapMode::Read, move |result| {
@@ -149,6 +150,7 @@ pub fn capture_image<R, F: FnOnce(&[u8], u32) -> R>(
     let map = buffer_slice
         .get_mapped_range()
         .expect("Buffer slice must be mappable");
+    ruffle_render::perf_counters::record_readback(start.elapsed().as_micros() as u64);
     let result = with_rgba(&map, dimensions.padded_bytes_per_row);
     drop(map);
     buffer.unmap();
