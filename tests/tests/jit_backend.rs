@@ -10,9 +10,30 @@ pub struct WasmiJit {
     functions: RefCell<Vec<Compiled>>,
 }
 
+fn link(linker: &mut Linker<()>) -> Result<(), wasmi::errors::LinkerError> {
+    let m = ruffle_core::JIT_IMPORT_MODULE;
+    linker.func_wrap(m, "get_number", |h: f64, s: i32| -> f64 {
+        ruffle_core::helper_get_number(h, s as u32)
+    })?;
+    linker.func_wrap(m, "get_object", |h: f64, s: i32| -> f64 {
+        ruffle_core::helper_get_object(h, s as u32)
+    })?;
+    linker.func_wrap(m, "set_slot", |h: f64, s: i32, v: f64, k: i32| {
+        ruffle_core::helper_set_slot(h, s as u32, v, k as u32)
+    })?;
+    linker.func_wrap(m, "deopt_begin", |ip: i32| {
+        ruffle_core::helper_deopt_begin(ip as u32)
+    })?;
+    linker.func_wrap(m, "deopt_value", |k: i32, v: f64| {
+        ruffle_core::helper_deopt_value(k as u32, v)
+    })?;
+    Ok(())
+}
+
 fn new_backend() -> Box<dyn ruffle_core::JitBackend> {
     let engine = Engine::default();
-    let linker = <Linker<()>>::new(&engine);
+    let mut linker = <Linker<()>>::new(&engine);
+    link(&mut linker).expect("jit helpers link");
     Box::new(WasmiJit {
         engine,
         linker,
