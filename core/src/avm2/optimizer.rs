@@ -59,7 +59,16 @@ pub fn optimize<'gc>(
 
     peephole::postprocess_peephole(code_slice, &jump_targets);
 
+    peephole::thread_jumps(code_slice, &mut jump_targets);
+
     peephole::fuse_peephole(code_slice, &jump_targets, method_exceptions.is_empty());
+
+    let exception_boundaries = method_exceptions
+        .iter()
+        .flat_map(|exception| [exception.from_offset, exception.to_offset])
+        .collect::<HashSet<_>>();
+
+    peephole::fuse_superinstructions(code_slice, &jump_targets, &exception_boundaries);
 
     dce::eliminate_dead_code(code_slice, &jump_targets);
 
