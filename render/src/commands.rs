@@ -3,7 +3,7 @@ use crate::bitmap::{BitmapHandle, PixelRegion, PixelSnapping};
 use crate::matrix::Matrix;
 use crate::pixel_bender::PixelBenderShaderHandle;
 use crate::transform::Transform;
-use swf::{BlendMode, Color};
+use swf::{BlendMode, Color, Twips};
 
 pub trait CommandHandler {
     fn render_bitmap(
@@ -57,6 +57,78 @@ impl CommandList {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.commands.is_empty()
+    }
+
+    pub fn translated(self, dx: Twips, dy: Twips) -> Option<Self> {
+        let offset = |matrix: &mut Matrix| {
+            matrix.tx += dx;
+            matrix.ty += dy;
+        };
+        let mut commands = Vec::with_capacity(self.commands.len());
+        for command in self.commands {
+            commands.push(match command {
+                Command::RenderBitmap {
+                    bitmap,
+                    mut transform,
+                    smoothing,
+                    pixel_snapping,
+                    region,
+                } => {
+                    if transform.perspective_projection.is_some() {
+                        return None;
+                    }
+                    offset(&mut transform.matrix);
+                    Command::RenderBitmap {
+                        bitmap,
+                        transform,
+                        smoothing,
+                        pixel_snapping,
+                        region,
+                    }
+                }
+                Command::RenderShape {
+                    shape,
+                    mut transform,
+                } => {
+                    if transform.perspective_projection.is_some() {
+                        return None;
+                    }
+                    offset(&mut transform.matrix);
+                    Command::RenderShape { shape, transform }
+                }
+                Command::RenderStage3D { .. } => return None,
+                Command::RenderAlphaMask {
+                    maskee_commands,
+                    mask_commands,
+                } => Command::RenderAlphaMask {
+                    maskee_commands: maskee_commands.translated(dx, dy)?,
+                    mask_commands: mask_commands.translated(dx, dy)?,
+                },
+                Command::DrawRect { color, mut matrix } => {
+                    offset(&mut matrix);
+                    Command::DrawRect { color, matrix }
+                }
+                Command::DrawLine { color, mut matrix } => {
+                    offset(&mut matrix);
+                    Command::DrawLine { color, matrix }
+                }
+                Command::DrawLineRect { color, mut matrix } => {
+                    offset(&mut matrix);
+                    Command::DrawLineRect { color, matrix }
+                }
+                Command::Blend(commands, mode) => {
+                    Command::Blend(commands.translated(dx, dy)?, mode)
+                }
+                command @ (Command::PushMask
+                | Command::ActivateMask
+                | Command::DeactivateMask
+                | Command::PopMask) => command,
+            });
+        }
+        Some(Self {
+            commands,
+            maskers_in_progress: self.maskers_in_progress,
+        })
     }
 
     pub fn execute(self, handler: &mut impl CommandHandler) {
