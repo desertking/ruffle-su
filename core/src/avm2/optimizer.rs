@@ -59,6 +59,8 @@ pub fn optimize<'gc>(
 
     peephole::postprocess_peephole(code_slice, &jump_targets);
 
+    peephole::thread_jumps(code_slice, &mut jump_targets);
+
     peephole::fuse_peephole(code_slice, &jump_targets, method_exceptions.is_empty());
 
     let exception_boundaries = method_exceptions
