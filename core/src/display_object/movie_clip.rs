@@ -3211,7 +3211,7 @@ impl<'gc> TInteractiveObject<'gc> for MovieClip<'gc> {
                 // This MovieClip operates in "button mode" if it has a mouse handler,
                 // either via on(..) or via property mc.onRelease, etc.
                 let is_button_mode =
-                    self.may_be_picked_as_button(context, point) && self.is_button_mode(context);
+                    self.is_button_mode(context) && self.may_be_picked_as_button(context, point);
 
                 if is_button_mode {
                     // A `hitArea` that currently resolves to a display object
