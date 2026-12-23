@@ -861,8 +861,21 @@ impl<'gc> MovieClip<'gc> {
     pub fn set_last_queued_script_frame(self, frame: Option<FrameNumber>) {
         self.0.last_queued_script_frame.set(frame);
         if frame.is_none() {
+            self.0.timeline_changed();
             self.base().mark_frame_work_pending();
         }
+    }
+
+    fn current_frame_script_done(self) -> bool {
+        let current_frame = self.0.current_frame.get();
+        self.0.queued_script_frame.get() == current_frame
+            && self.0.last_queued_script_frame.get() == Some(current_frame)
+            && {
+                let goto = self.0.queued_goto.take();
+                let none = goto.is_none();
+                self.0.queued_goto.set(goto);
+                none
+            }
     }
 
     pub fn set_programmatically_played(self) {
@@ -2556,9 +2569,9 @@ impl<'gc> MovieClip<'gc> {
                     | MovieClipFlags::EXECUTING_AVM2_FRAME_SCRIPT,
             )
             || self.base().should_skip_next_enter_frame()
-            || self.has_pending_script()
             || self.frames_loaded() < 1
-            || self.has_frame_script(self.0.current_frame.get())
+            || ((self.has_pending_script() || self.has_frame_script(self.0.current_frame.get()))
+                && !self.current_frame_script_done())
             || !self.0.queued_tags.borrow().is_empty()
         {
             return false;
