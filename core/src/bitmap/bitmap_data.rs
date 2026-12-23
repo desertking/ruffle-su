@@ -689,6 +689,9 @@ mod wrapper {
                 pixel_snapping,
                 inner_bitmap_data.full_region(),
             );
+            if let Some(bitmaps) = &mut context.offscreen_bitmaps {
+                bitmaps.push(super::BitmapData(*self));
+            }
         }
 
         pub fn gpu_dirty_region(&self) -> Option<PixelRegion> {
