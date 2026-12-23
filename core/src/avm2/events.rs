@@ -8,7 +8,7 @@ use crate::avm2::object::{EventObject, FunctionObject, Object, TObject as _};
 use crate::display_object::TDisplayObject;
 use crate::string::AvmString;
 use fnv::FnvHashMap;
-use gc_arena::Collect;
+use gc_arena::{Collect, Mutation};
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 
@@ -487,6 +487,17 @@ pub fn dispatch_event<'gc>(
 
     // If the target is set, the event was handled
     event.event().target.is_some()
+}
+
+pub fn has_listener<'gc>(object: Object<'gc>, event: AvmString<'gc>, mc: &Mutation<'gc>) -> bool {
+    object
+        .get_slot(slots::DISPATCH_LIST)
+        .as_object()
+        .and_then(|list| {
+            list.as_dispatch_mut(mc)
+                .map(|list| list.has_event_listener(event))
+        })
+        .unwrap_or(false)
 }
 
 /// Like `dispatch_event`, but does not run the Capturing and Bubbling phases,
