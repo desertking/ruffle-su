@@ -1996,6 +1996,21 @@ pub fn draw<'gc>(
 
     let handle = target.bitmap_handle(context.gc(), context.renderer);
 
+    let mut draw_region = dirty_region;
+    if let Some(clip_rect) = &clip_rect {
+        let mut clip = PixelRegion::from(*clip_rect);
+        clip.clamp(target.width(), target.height());
+        draw_region = PixelRegion {
+            x_min: draw_region.x_min.max(clip.x_min),
+            y_min: draw_region.y_min.max(clip.y_min),
+            x_max: draw_region.x_max.min(clip.x_max),
+            y_max: draw_region.y_max.min(clip.y_max),
+        };
+        if draw_region.x_min >= draw_region.x_max || draw_region.y_min >= draw_region.y_max {
+            draw_region = dirty_region;
+        }
+    }
+
     let (target, include_dirty_area) = target.overwrite_cpu_pixels_from_gpu(context.gc());
     let mut write = target.borrow_mut(context.gc());
     // If we have another dirty area to preserve, expand this to include it
@@ -2007,9 +2022,13 @@ pub fn draw<'gc>(
         cache_draws.is_empty(),
         "BitmapData.draw() should not use cacheAsBitmap"
     );
-    let image = context
-        .renderer
-        .render_offscreen(handle, commands, quality, dirty_region);
+    let image = context.renderer.render_offscreen_region(
+        handle,
+        commands,
+        quality,
+        dirty_region,
+        draw_region,
+    );
 
     match image {
         Some(sync_handle) => {
