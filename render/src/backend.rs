@@ -54,6 +54,17 @@ pub trait RenderBackend: Any {
         bounds: PixelRegion,
     ) -> Option<Box<dyn SyncHandle>>;
 
+    fn render_offscreen_region(
+        &mut self,
+        handle: BitmapHandle,
+        commands: CommandList,
+        quality: StageQuality,
+        bounds: PixelRegion,
+        _draw_region: PixelRegion,
+    ) -> Option<Box<dyn SyncHandle>> {
+        self.render_offscreen(handle, commands, quality, bounds)
+    }
+
     fn render_offscreen_cpu(
         &mut self,
         _commands: &CommandList,
