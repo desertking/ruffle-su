@@ -72,16 +72,16 @@ pub fn attach_video<'gc>(
 
 fn width<'gc>(
     video: Video<'gc>,
-    _activation: &mut Activation<'_, 'gc>,
+    activation: &mut Activation<'_, 'gc>,
     _args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
-    Ok(video.decoded_size().0.into())
+    Ok(video.decoded_size(activation.context).0.into())
 }
 
 fn height<'gc>(
     video: Video<'gc>,
-    _activation: &mut Activation<'_, 'gc>,
+    activation: &mut Activation<'_, 'gc>,
     _args: &[Value<'gc>],
 ) -> Result<Value<'gc>, Error<'gc>> {
-    Ok(video.decoded_size().1.into())
+    Ok(video.decoded_size(activation.context).1.into())
 }

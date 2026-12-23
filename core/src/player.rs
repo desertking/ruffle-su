@@ -2079,6 +2079,7 @@ impl Player {
             let mut cache_draws = vec![];
             let mut render_context = RenderContext {
                 renderer: this.renderer.deref_mut(),
+                video: this.video.deref_mut(),
                 commands: CommandList::new(),
                 cache_draws: &mut cache_draws,
                 gc_context,
