@@ -1129,6 +1129,14 @@ pub fn copy_pixels<'gc>(
         }
     }
 
+    if !blend
+        && !target.ptr_eq(source_bitmap)
+        && target.gpu_dirty_region().is_some()
+        && copy_on_gpu(context, source_bitmap, target, source_region, dest_region)
+    {
+        return;
+    }
+
     copy_on_cpu(
         context.gc(),
         context.renderer,
@@ -1138,6 +1146,35 @@ pub fn copy_pixels<'gc>(
         dest_region,
         blend,
     );
+}
+
+fn copy_on_gpu<'gc>(
+    context: &mut UpdateContext<'gc>,
+    source: BitmapData<'gc>,
+    target: BitmapData<'gc>,
+    source_region: PixelRegion,
+    dest_region: PixelRegion,
+) -> bool {
+    let source_handle = source.bitmap_handle(context.gc(), context.renderer);
+    let target_handle = target.bitmap_handle(context.gc(), context.renderer);
+    let mut bounds = dest_region;
+    if let Some(old) = target.gpu_dirty_region() {
+        bounds.union(old);
+    }
+    let Some(sync_handle) = context.renderer.copy_bitmap_region(
+        &source_handle,
+        source_region,
+        target_handle,
+        (dest_region.x_min, dest_region.y_min),
+        bounds,
+    ) else {
+        return false;
+    };
+    let (target, _) = target.overwrite_cpu_pixels_from_gpu(context.gc());
+    target
+        .borrow_mut(context.gc())
+        .set_gpu_dirty(context.gc(), sync_handle, bounds);
+    true
 }
 
 #[expect(clippy::too_many_arguments)]
