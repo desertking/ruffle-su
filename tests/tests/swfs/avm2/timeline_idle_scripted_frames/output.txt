@@ -1,0 +1,37 @@
+orphan frame 1 script
+onStage frame 1 script
+tick 1: onStage=1 orphan=1
+tick 2: onStage=1 orphan=1
+tick 3: onStage=1 orphan=1
+gotoAndStop(2) on both
+onStage frame 2 script
+orphan frame 2 script
+tick 4: onStage=2 orphan=2
+tick 5: onStage=2 orphan=2
+tick 6: onStage=2 orphan=2
+gotoAndStop(2) again on both
+tick 7: onStage=2 orphan=2
+tick 8: onStage=2 orphan=2
+remove the clip on stage
+tick 9: onStage=2 orphan=2
+tick 10: onStage=2 orphan=2
+play() both
+tick 11: onStage=3 orphan=3
+orphan frame 3 script
+onStage frame 3 script
+tick 12: onStage=3 orphan=3
+tick 13: onStage=3 orphan=3
+gotoAndPlay(1) on the removed clip and add it back
+onStage frame 1 script
+tick 14: onStage=1 orphan=3
+tick 15: onStage=1 orphan=3
+tick 16: onStage=1 orphan=3
+replace the frame script of the orphan's current frame
+orphan replaced script
+tick 17: onStage=1 orphan=3
+tick 18: onStage=1 orphan=3
+nextFrame() on both
+onStage frame 2 script
+tick 19: onStage=2 orphan=3
+tick 20: onStage=2 orphan=3
+tick 21: onStage=2 orphan=3
