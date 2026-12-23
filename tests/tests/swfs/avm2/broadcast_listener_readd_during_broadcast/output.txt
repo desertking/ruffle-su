@@ -1,0 +1,139 @@
+  exitFrame 0
+  exitFrame 1
+  exitFrame 2
+  exitFrame 3
+  exitFrame 4
+  exitFrame 5
+tick 1
+  enterFrame 0
+  enterFrame 1
+  enterFrame 2
+  remove 0, 1 and 4
+  enterFrame 3
+  enterFrame 5
+  exitFrame 0
+  exitFrame 1
+  exitFrame 2
+  exitFrame 3
+  exitFrame 4
+  exitFrame 5
+tick 2
+  enterFrame 2
+  enterFrame 3
+  enterFrame 5
+  exitFrame 0
+  exitFrame 1
+  exitFrame 2
+  exitFrame 3
+  exitFrame 4
+  exitFrame 5
+tick 3
+  enterFrame 2
+  add 0 and 1, which come before 2
+  enterFrame 3
+  enterFrame 5
+  exitFrame 0
+  exitFrame 1
+  exitFrame 2
+  exitFrame 3
+  exitFrame 4
+  exitFrame 5
+tick 4
+  enterFrame 0
+  enterFrame 1
+  enterFrame 2
+  enterFrame 3
+  enterFrame 5
+  exitFrame 0
+  exitFrame 1
+  exitFrame 2
+  exitFrame 3
+  exitFrame 4
+  exitFrame 5
+tick 5
+  enterFrame 0
+  enterFrame 1
+  enterFrame 2
+  add 4, which comes after 2
+  enterFrame 3
+  enterFrame 4
+  enterFrame 5
+  exitFrame 0
+  exitFrame 1
+  exitFrame 2
+  exitFrame 3
+  exitFrame 4
+  exitFrame 5
+tick 6
+  enterFrame 0
+  enterFrame 1
+  enterFrame 2
+  remove 1, 2 and 3
+  enterFrame 4
+  enterFrame 5
+  exitFrame 0
+  exitFrame 1
+  exitFrame 2
+  exitFrame 3
+  exitFrame 4
+  exitFrame 5
+tick 7
+  enterFrame 0
+  enterFrame 4
+  enterFrame 5
+  exitFrame 0
+  exitFrame 1
+  exitFrame 2
+  exitFrame 3
+  exitFrame 4
+  exitFrame 5
+tick 8
+  enterFrame 0
+  enterFrame 4
+  enterFrame 5
+  exitFrame 0
+  exitFrame 1
+  exitFrame 2
+  remove 0 and 1, then run a nested frame
+  exitFrame 2 (nested)
+  exitFrame 3 (nested)
+  exitFrame 4 (nested)
+  exitFrame 5 (nested)
+  nested frame done
+  exitFrame 3
+  exitFrame 4
+  exitFrame 5
+tick 9
+  enterFrame 0
+  enterFrame 4
+  enterFrame 5
+  exitFrame 2
+  exitFrame 3
+  exitFrame 4
+  exitFrame 5
+tick 10
+  enterFrame 0
+  enterFrame 4
+  enterFrame 5
+  exitFrame 2
+  add 0 and 1, then run a nested frame
+  exitFrame 0 (nested)
+  exitFrame 1 (nested)
+  exitFrame 2 (nested)
+  exitFrame 3 (nested)
+  exitFrame 4 (nested)
+  exitFrame 5 (nested)
+  nested frame done
+  exitFrame 3
+  exitFrame 4
+  exitFrame 5
+tick 11
+  enterFrame 0
+  enterFrame 4
+  enterFrame 5
+  exitFrame 0
+  exitFrame 1
+  exitFrame 2
+  exitFrame 3
+  exitFrame 4
+  exitFrame 5
