@@ -2445,18 +2445,7 @@ impl<'gc> MovieClip<'gc> {
                 self.avm1_root(),
             );
 
-            let handlers = [
-                istr!(activation.context, "onDragOver"),
-                istr!(activation.context, "onDragOut"),
-                istr!(activation.context, "onPress"),
-                istr!(activation.context, "onRelease"),
-                istr!(activation.context, "onReleaseOutside"),
-                istr!(activation.context, "onRollOut"),
-                istr!(activation.context, "onRollOver"),
-            ];
-            handlers
-                .into_iter()
-                .any(|handler| object.has_property(&mut activation, handler))
+            object.has_button_handler(&mut activation)
         } else {
             false
         }
