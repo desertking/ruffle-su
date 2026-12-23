@@ -1,0 +1,36 @@
+tick 1: l0=1 l1=1 l2=1 removed=1 inBox=1
+tick 2: l0=1 l1=1 l2=1 removed=1 inBox=1
+tick 3: l0=1 l1=1 l2=1 removed=1 inBox=1
+play() on an orphan that was never added
+tick 4: l0=2 l1=1 l2=1 removed=1 inBox=1
+tick 5: l0=3 l1=1 l2=1 removed=1 inBox=1
+remove a stopped clip from the stage
+tick 6: l0=1 l1=1 l2=1 removed=1 inBox=1
+tick 7: l0=2 l1=1 l2=1 removed=1 inBox=1
+tick 8: l0=3 l1=1 l2=1 removed=1 inBox=1
+play() on the removed clip
+tick 9: l0=1 l1=1 l2=1 removed=2 inBox=1
+tick 10: l0=2 l1=1 l2=1 removed=3 inBox=1
+tick 11: l0=3 l1=1 l2=1 removed=1 inBox=1
+stop() everything, gotoAndStop(3) on an idle orphan
+tick 12: l0=3 l1=3 l2=1 removed=1 inBox=1
+tick 13: l0=3 l1=3 l2=1 removed=1 inBox=1
+gotoAndPlay(2) on an orphan with a frame script on frame 3
+tick 14: l0=3 l1=3 l2=3 removed=1 inBox=1
+loose[2] frame script on frame 3 ran
+tick 15: l0=3 l1=3 l2=1 removed=1 inBox=1
+tick 16: l0=3 l1=3 l2=2 removed=1 inBox=1
+addFrameScript on the current frame of an idle orphan
+loose[1] frame script on frame 3 ran
+tick 17: l0=3 l1=3 l2=3 removed=1 inBox=1
+loose[2] frame script on frame 3 ran
+tick 18: l0=3 l1=3 l2=1 removed=1 inBox=1
+play() a clip inside an orphaned container
+tick 19: l0=3 l1=3 l2=2 removed=1 inBox=2
+tick 20: l0=3 l1=3 l2=3 removed=1 inBox=3
+loose[2] frame script on frame 3 ran
+tick 21: l0=3 l1=3 l2=1 removed=1 inBox=1
+add the removed clip back
+tick 22: l0=3 l1=3 l2=2 removed=2 inBox=2
+tick 23: l0=3 l1=3 l2=3 removed=3 inBox=3
+loose[2] frame script on frame 3 ran
