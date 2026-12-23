@@ -28,6 +28,9 @@ pub enum Op<'gc> {
         inputs_integral: bool,
     },
     AddI,
+    AddLocal {
+        index: u32,
+    },
     ApplyType {
         num_types: u32,
     },
@@ -161,6 +164,10 @@ pub enum Op<'gc> {
     GetLocal {
         index: u32,
     },
+    GetLocal2 {
+        first: u32,
+        second: u32,
+    },
     GetOuterScope {
         index: usize,
     },
@@ -195,6 +202,11 @@ pub enum Op<'gc> {
         local: u32,
         slot: u32,
     },
+    GetLocalSlotToLocal {
+        local: u32,
+        slot: u32,
+        dest: u32,
+    },
     GetLocalSlotSlot {
         local: u32,
         first: u32,
@@ -214,6 +226,20 @@ pub enum Op<'gc> {
         offset: usize,
     },
     IfTrue {
+        offset: usize,
+    },
+    IfCompare {
+        comparison: Comparison,
+        jump_if: bool,
+        offset: usize,
+    },
+    IfNullish {
+        jump_if: bool,
+        offset: usize,
+    },
+    IfLocalNullish {
+        local: u32,
+        jump_if: bool,
         offset: usize,
     },
     In,
@@ -250,6 +276,9 @@ pub enum Op<'gc> {
     LShift,
     Modulo,
     Multiply,
+    MultiplyLocal {
+        index: u32,
+    },
     MultiplyI,
     Negate,
     NegateI,
@@ -358,6 +387,9 @@ pub enum Op<'gc> {
         /// See comment on `Op::Add`
         inputs_integral: bool,
     },
+    SubtractLocal {
+        index: u32,
+    },
     SubtractI,
     Swap,
     Sxi1,
@@ -381,8 +413,11 @@ impl Op<'_> {
                 | Op::GetScopeObject { .. }
                 | Op::GetOuterScope { .. }
                 | Op::GetLocal { .. }
+                | Op::GetLocal2 { .. }
                 | Op::IfTrue { .. }
                 | Op::IfFalse { .. }
+                | Op::IfNullish { .. }
+                | Op::IfLocalNullish { .. }
                 | Op::IsType { .. }
                 | Op::Jump { .. }
                 | Op::Kill { .. }
