@@ -243,3 +243,8 @@ wgpu-core-deps-apple = { git = "https://github.com/desertking/wgpu", branch = "w
 wgpu-core-deps-emscripten = { git = "https://github.com/desertking/wgpu", branch = "wgpu-su" }
 wgpu-core-deps-wasm = { git = "https://github.com/desertking/wgpu", branch = "wgpu-su" }
 wgpu-core-deps-windows-linux-android = { git = "https://github.com/desertking/wgpu", branch = "wgpu-su" }
+
+[patch."https://github.com/ruffle-rs/nihav-vp6"]
+nihav_core = { git = "https://github.com/desertking/nihav-vp6", branch = "su-perf" }
+nihav_codec_support = { git = "https://github.com/desertking/nihav-vp6", branch = "su-perf" }
+nihav_duck = { git = "https://github.com/desertking/nihav-vp6", branch = "su-perf" }
