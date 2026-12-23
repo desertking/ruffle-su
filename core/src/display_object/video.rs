@@ -8,7 +8,7 @@ use crate::avm2::StageObject as Avm2StageObject;
 use crate::context::{RenderContext, UpdateContext};
 use crate::display_object::{
     Avm1TextFieldBinding, BoundsMode, DisplayObject, DisplayObjectBase, RenderOptions,
-    TDisplayObject,
+    TDisplayObject, is_fully_transparent,
 };
 use crate::streams::NetStream;
 use crate::tag_utils::{SwfMovie, SwfSlice};
@@ -318,7 +318,7 @@ impl<'gc> Video<'gc> {
             color_transform = object.base().color_transform() * color_transform;
             node = object.parent();
         }
-        is_transparent(&color_transform)
+        is_fully_transparent(&color_transform)
     }
 
     fn decode_pending_frame(self, video: &mut dyn VideoBackend, renderer: &mut dyn RenderBackend) {
@@ -427,10 +427,6 @@ impl<'gc> Video<'gc> {
             }
         }
     }
-}
-
-fn is_transparent(color_transform: &ColorTransform) -> bool {
-    color_transform.a_multiply.is_zero() && color_transform.a_add <= 0
 }
 
 impl<'gc> TDisplayObject<'gc> for Video<'gc> {
@@ -601,7 +597,7 @@ impl<'gc> TDisplayObject<'gc> for Video<'gc> {
         }
 
         let mut transform = context.transform_stack.transform();
-        if !is_transparent(&transform.color_transform) {
+        if !is_fully_transparent(&transform.color_transform) {
             self.decode_pending_frame(context.video, context.renderer);
         }
         let bounds = self.self_bounds(BoundsMode::Engine);
