@@ -8,6 +8,17 @@ use crate::string::AvmAtom;
 use gc_arena::{Collect, Gc};
 use std::cell::Cell;
 
+#[derive(Clone, Collect, Copy, Debug, PartialEq, Eq)]
+#[collect(require_static)]
+pub enum Comparison {
+    LessThan,
+    LessEquals,
+    GreaterThan,
+    GreaterEquals,
+    Equals,
+    StrictEquals,
+}
+
 #[derive(Clone, Collect, Copy, Debug)]
 #[collect(no_drop)]
 pub enum Op<'gc> {
