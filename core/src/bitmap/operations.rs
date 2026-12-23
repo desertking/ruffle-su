@@ -1129,6 +1129,14 @@ pub fn copy_pixels<'gc>(
         }
     }
 
+    if !blend
+        && !target.ptr_eq(source_bitmap)
+        && target.gpu_dirty_region().is_some()
+        && copy_on_gpu(context, source_bitmap, target, source_region, dest_region)
+    {
+        return;
+    }
+
     copy_on_cpu(
         context.gc(),
         context.renderer,
@@ -1138,6 +1146,35 @@ pub fn copy_pixels<'gc>(
         dest_region,
         blend,
     );
+}
+
+fn copy_on_gpu<'gc>(
+    context: &mut UpdateContext<'gc>,
+    source: BitmapData<'gc>,
+    target: BitmapData<'gc>,
+    source_region: PixelRegion,
+    dest_region: PixelRegion,
+) -> bool {
+    let source_handle = source.bitmap_handle(context.gc(), context.renderer);
+    let target_handle = target.bitmap_handle(context.gc(), context.renderer);
+    let mut bounds = dest_region;
+    if let Some(old) = target.gpu_dirty_region() {
+        bounds.union(old);
+    }
+    let Some(sync_handle) = context.renderer.copy_bitmap_region(
+        &source_handle,
+        source_region,
+        target_handle,
+        (dest_region.x_min, dest_region.y_min),
+        bounds,
+    ) else {
+        return false;
+    };
+    let (target, _) = target.overwrite_cpu_pixels_from_gpu(context.gc());
+    target
+        .borrow_mut(context.gc())
+        .set_gpu_dirty(context.gc(), sync_handle, bounds);
+    true
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -1996,6 +2033,21 @@ pub fn draw<'gc>(
 
     let handle = target.bitmap_handle(context.gc(), context.renderer);
 
+    let mut draw_region = dirty_region;
+    if let Some(clip_rect) = &clip_rect {
+        let mut clip = PixelRegion::from(*clip_rect);
+        clip.clamp(target.width(), target.height());
+        draw_region = PixelRegion {
+            x_min: draw_region.x_min.max(clip.x_min),
+            y_min: draw_region.y_min.max(clip.y_min),
+            x_max: draw_region.x_max.min(clip.x_max),
+            y_max: draw_region.y_max.min(clip.y_max),
+        };
+        if draw_region.x_min >= draw_region.x_max || draw_region.y_min >= draw_region.y_max {
+            draw_region = dirty_region;
+        }
+    }
+
     let (target, include_dirty_area) = target.overwrite_cpu_pixels_from_gpu(context.gc());
     let mut write = target.borrow_mut(context.gc());
     // If we have another dirty area to preserve, expand this to include it
@@ -2007,9 +2059,13 @@ pub fn draw<'gc>(
         cache_draws.is_empty(),
         "BitmapData.draw() should not use cacheAsBitmap"
     );
-    let image = context
-        .renderer
-        .render_offscreen(handle, commands, quality, dirty_region);
+    let image = context.renderer.render_offscreen_region(
+        handle,
+        commands,
+        quality,
+        dirty_region,
+        draw_region,
+    );
 
     match image {
         Some(sync_handle) => {

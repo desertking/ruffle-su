@@ -37,7 +37,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::num::NonZeroU32;
 use std::sync::Arc;
-use swf::Color;
+use swf::{Color, Twips};
 use tracing::instrument;
 use wgpu::SubmissionIndex;
 use wgpu_profiler::{GpuProfiler, GpuProfilerSettings};
@@ -91,6 +91,8 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
 
 const CPU_RASTER_CREDIT: u32 = 64;
 const OFFSCREEN_TEXTURE_POOL_IDLE_FRAMES: u64 = 2;
+const OFFSCREEN_REGION_PADDING: u32 = 2;
+const OFFSCREEN_REGION_GRANULARITY: u32 = 256;
 
 impl WgpuRenderBackend<SwapChainTarget> {
     #[cfg(target_family = "wasm")]
@@ -856,6 +858,191 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
 
         self.active_frame.maybe_flush(&self.descriptors);
         Some(self.make_queue_sync_handle(target, None, handle, bounds))
+    }
+
+    fn render_offscreen_region(
+        &mut self,
+        handle: BitmapHandle,
+        commands: CommandList,
+        quality: StageQuality,
+        bounds: PixelRegion,
+        draw_region: PixelRegion,
+    ) -> Option<Box<dyn SyncHandle>> {
+        let texture = as_texture(&handle);
+        let (width, height) = (texture.texture.width(), texture.texture.height());
+        let mut region = PixelRegion::for_region(
+            draw_region.x_min.saturating_sub(OFFSCREEN_REGION_PADDING),
+            draw_region.y_min.saturating_sub(OFFSCREEN_REGION_PADDING),
+            draw_region.width() + 2 * OFFSCREEN_REGION_PADDING,
+            draw_region.height() + 2 * OFFSCREEN_REGION_PADDING,
+        );
+        region.clamp(width, height);
+        let region_width = region
+            .width()
+            .next_multiple_of(OFFSCREEN_REGION_GRANULARITY)
+            .min(width);
+        let region_height = region
+            .height()
+            .next_multiple_of(OFFSCREEN_REGION_GRANULARITY)
+            .min(height);
+        let region = PixelRegion::for_region(
+            region.x_min.min(width - region_width),
+            region.y_min.min(height - region_height),
+            region_width,
+            region_height,
+        );
+        let area = region.width() as u64 * region.height() as u64;
+        if area == 0 || area * 4 > width as u64 * height as u64 * 3 {
+            return self.render_offscreen(handle, commands, quality, bounds);
+        }
+        let Some(commands) = commands.clone().translated(
+            Twips::from_pixels_i32(-(region.x_min as i32)),
+            Twips::from_pixels_i32(-(region.y_min as i32)),
+        ) else {
+            return self.render_offscreen(handle, commands, quality, bounds);
+        };
+
+        let extent = wgpu::Extent3d {
+            width: region.width(),
+            height: region.height(),
+            depth_or_array_layers: 1,
+        };
+        let origin = wgpu::Origin3d {
+            x: region.x_min,
+            y: region.y_min,
+            z: 0,
+        };
+        let scratch = self.offscreen_texture_pool.get_texture(
+            &self.descriptors,
+            extent,
+            wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            wgpu::TextureFormat::Rgba8Unorm,
+            1,
+        );
+        self.active_frame.command_encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture.texture,
+                mip_level: 0,
+                origin,
+                aspect: wgpu::TextureAspect::All,
+            },
+            scratch.0.as_image_copy(),
+            extent,
+        );
+
+        let surface = Surface::new(
+            &self.descriptors,
+            quality,
+            region.width(),
+            region.height(),
+            wgpu::TextureFormat::Rgba8Unorm,
+        );
+        let target = surface.draw_commands(
+            RenderTargetMode::FreshWithTexture(scratch.0.clone()),
+            &self.descriptors,
+            &self.meshes,
+            commands,
+            &mut self.active_frame.staging_belt,
+            &mut self.chunk_buffers,
+            &mut self.profiler.scope(
+                "Offscreen region commands",
+                &mut self.active_frame.command_encoder,
+            ),
+            LayerRef::Current,
+            &mut self.offscreen_texture_pool,
+        );
+        self.active_frame.command_encoder.copy_texture_to_texture(
+            target.color_texture().as_image_copy(),
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture.texture,
+                mip_level: 0,
+                origin,
+                aspect: wgpu::TextureAspect::All,
+            },
+            extent,
+        );
+        drop(target);
+        drop(scratch);
+
+        self.active_frame.maybe_flush(&self.descriptors);
+        let texture_target = TextureTarget {
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            texture: texture.texture.clone(),
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            buffer: None,
+        };
+        Some(self.make_queue_sync_handle(texture_target, None, handle, bounds))
+    }
+
+    fn copy_bitmap_region(
+        &mut self,
+        source: &BitmapHandle,
+        source_region: PixelRegion,
+        destination: BitmapHandle,
+        dest_point: (u32, u32),
+        bounds: PixelRegion,
+    ) -> Option<Box<dyn SyncHandle>> {
+        let source_texture = as_texture(source);
+        let dest_texture = as_texture(&destination);
+        if source_texture.texture == dest_texture.texture
+            || source_texture.texture.format() != dest_texture.texture.format()
+        {
+            return None;
+        }
+        let (width, height) = (dest_texture.texture.width(), dest_texture.texture.height());
+        if source_region.x_max > source_texture.texture.width()
+            || source_region.y_max > source_texture.texture.height()
+            || dest_point.0 + source_region.width() > width
+            || dest_point.1 + source_region.height() > height
+        {
+            return None;
+        }
+        self.active_frame.command_encoder.copy_texture_to_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &source_texture.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: source_region.x_min,
+                    y: source_region.y_min,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &dest_texture.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: dest_point.0,
+                    y: dest_point.1,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: source_region.width(),
+                height: source_region.height(),
+                depth_or_array_layers: 1,
+            },
+        );
+        self.active_frame.maybe_flush(&self.descriptors);
+        let texture_target = TextureTarget {
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            texture: dest_texture.texture.clone(),
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            buffer: None,
+        };
+        Some(self.make_queue_sync_handle(texture_target, None, destination, bounds))
     }
 
     fn render_offscreen_cpu(
