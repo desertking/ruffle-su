@@ -1,0 +1,6 @@
+Hides an embedded VP6 video while its timeline keeps seeking, draws it into a
+BitmapData while it is hidden, shows it again, then makes it fully transparent
+and opaque again. Every image must show the frame the timeline is on, exactly
+as if each frame had been decoded when it was seeked to.
+
+The video frames are the ones of `visual/video/vp6_inter_frames`.
