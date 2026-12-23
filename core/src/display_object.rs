@@ -933,6 +933,10 @@ struct DrawCacheInfo {
     filters: Vec<Filter>,
 }
 
+pub fn is_fully_transparent(color_transform: &ColorTransform) -> bool {
+    color_transform.a_multiply.is_zero() && color_transform.a_add <= 0
+}
+
 pub fn render_base<'gc>(
     this: DisplayObject<'gc>,
     context: &mut RenderContext<'_, 'gc>,
@@ -949,6 +953,20 @@ pub fn render_base<'gc>(
     }
 
     let blend_mode = this.blend_mode();
+
+    if blend_mode == ExtendedBlendMode::Normal
+        && context.use_bitmap_cache
+        && this.is_bitmap_cached()
+        && this.maskee().is_none()
+        && !context.commands.drawing_mask()
+        && is_fully_transparent(&context.transform_stack.transform().color_transform)
+    {
+        if options.apply_transform {
+            context.transform_stack.pop();
+        }
+        return;
+    }
+
     let original_commands = if blend_mode != ExtendedBlendMode::Normal {
         Some(std::mem::take(&mut context.commands))
     } else {
