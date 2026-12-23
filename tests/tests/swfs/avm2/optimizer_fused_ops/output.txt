@@ -1,0 +1,174 @@
+0 ? 0: !lt le !gt ge eq seq nlt
+0 ? 0: !lt le !gt ge eq seq nlt
+0 ? 1: lt le !gt !ge !eq !seq nge
+0 ? -1: !lt !le gt ge !eq !seq nlt
+0 ? 1.5: lt le !gt !ge !eq !seq nge
+0 ? NaN: !lt !le !gt !ge !eq !seq nlt nge
+0 ? Infinity: lt le !gt !ge !eq !seq nge
+0 ? -Infinity: !lt !le gt ge !eq !seq nlt
+0 ? 2147483647: lt le !gt !ge !eq !seq nge
+0 ? -2147483648: !lt !le gt ge !eq !seq nlt
+0 ? 0: !lt le !gt ge eq seq nlt
+0 ? 0: !lt le !gt ge eq seq nlt
+0 ? 1: lt le !gt !ge !eq !seq nge
+0 ? -1: !lt !le gt ge !eq !seq nlt
+0 ? 1.5: lt le !gt !ge !eq !seq nge
+0 ? NaN: !lt !le !gt !ge !eq !seq nlt nge
+0 ? Infinity: lt le !gt !ge !eq !seq nge
+0 ? -Infinity: !lt !le gt ge !eq !seq nlt
+0 ? 2147483647: lt le !gt !ge !eq !seq nge
+0 ? -2147483648: !lt !le gt ge !eq !seq nlt
+1 ? 0: !lt !le gt ge !eq !seq nlt
+1 ? 0: !lt !le gt ge !eq !seq nlt
+1 ? 1: !lt le !gt ge eq seq nlt
+1 ? -1: !lt !le gt ge !eq !seq nlt
+1 ? 1.5: lt le !gt !ge !eq !seq nge
+1 ? NaN: !lt !le !gt !ge !eq !seq nlt nge
+1 ? Infinity: lt le !gt !ge !eq !seq nge
+1 ? -Infinity: !lt !le gt ge !eq !seq nlt
+1 ? 2147483647: lt le !gt !ge !eq !seq nge
+1 ? -2147483648: !lt !le gt ge !eq !seq nlt
+-1 ? 0: lt le !gt !ge !eq !seq nge
+-1 ? 0: lt le !gt !ge !eq !seq nge
+-1 ? 1: lt le !gt !ge !eq !seq nge
+-1 ? -1: !lt le !gt ge eq seq nlt
+-1 ? 1.5: lt le !gt !ge !eq !seq nge
+-1 ? NaN: !lt !le !gt !ge !eq !seq nlt nge
+-1 ? Infinity: lt le !gt !ge !eq !seq nge
+-1 ? -Infinity: !lt !le gt ge !eq !seq nlt
+-1 ? 2147483647: lt le !gt !ge !eq !seq nge
+-1 ? -2147483648: !lt !le gt ge !eq !seq nlt
+1.5 ? 0: !lt !le gt ge !eq !seq nlt
+1.5 ? 0: !lt !le gt ge !eq !seq nlt
+1.5 ? 1: !lt !le gt ge !eq !seq nlt
+1.5 ? -1: !lt !le gt ge !eq !seq nlt
+1.5 ? 1.5: !lt le !gt ge eq seq nlt
+1.5 ? NaN: !lt !le !gt !ge !eq !seq nlt nge
+1.5 ? Infinity: lt le !gt !ge !eq !seq nge
+1.5 ? -Infinity: !lt !le gt ge !eq !seq nlt
+1.5 ? 2147483647: lt le !gt !ge !eq !seq nge
+1.5 ? -2147483648: !lt !le gt ge !eq !seq nlt
+NaN ? 0: !lt !le !gt !ge !eq !seq nlt nge
+NaN ? 0: !lt !le !gt !ge !eq !seq nlt nge
+NaN ? 1: !lt !le !gt !ge !eq !seq nlt nge
+NaN ? -1: !lt !le !gt !ge !eq !seq nlt nge
+NaN ? 1.5: !lt !le !gt !ge !eq !seq nlt nge
+NaN ? NaN: !lt !le !gt !ge !eq !seq nlt nge
+NaN ? Infinity: !lt !le !gt !ge !eq !seq nlt nge
+NaN ? -Infinity: !lt !le !gt !ge !eq !seq nlt nge
+NaN ? 2147483647: !lt !le !gt !ge !eq !seq nlt nge
+NaN ? -2147483648: !lt !le !gt !ge !eq !seq nlt nge
+Infinity ? 0: !lt !le gt ge !eq !seq nlt
+Infinity ? 0: !lt !le gt ge !eq !seq nlt
+Infinity ? 1: !lt !le gt ge !eq !seq nlt
+Infinity ? -1: !lt !le gt ge !eq !seq nlt
+Infinity ? 1.5: !lt !le gt ge !eq !seq nlt
+Infinity ? NaN: !lt !le !gt !ge !eq !seq nlt nge
+Infinity ? Infinity: !lt le !gt ge eq seq nlt
+Infinity ? -Infinity: !lt !le gt ge !eq !seq nlt
+Infinity ? 2147483647: !lt !le gt ge !eq !seq nlt
+Infinity ? -2147483648: !lt !le gt ge !eq !seq nlt
+-Infinity ? 0: lt le !gt !ge !eq !seq nge
+-Infinity ? 0: lt le !gt !ge !eq !seq nge
+-Infinity ? 1: lt le !gt !ge !eq !seq nge
+-Infinity ? -1: lt le !gt !ge !eq !seq nge
+-Infinity ? 1.5: lt le !gt !ge !eq !seq nge
+-Infinity ? NaN: !lt !le !gt !ge !eq !seq nlt nge
+-Infinity ? Infinity: lt le !gt !ge !eq !seq nge
+-Infinity ? -Infinity: !lt le !gt ge eq seq nlt
+-Infinity ? 2147483647: lt le !gt !ge !eq !seq nge
+-Infinity ? -2147483648: lt le !gt !ge !eq !seq nge
+2147483647 ? 0: !lt !le gt ge !eq !seq nlt
+2147483647 ? 0: !lt !le gt ge !eq !seq nlt
+2147483647 ? 1: !lt !le gt ge !eq !seq nlt
+2147483647 ? -1: !lt !le gt ge !eq !seq nlt
+2147483647 ? 1.5: !lt !le gt ge !eq !seq nlt
+2147483647 ? NaN: !lt !le !gt !ge !eq !seq nlt nge
+2147483647 ? Infinity: lt le !gt !ge !eq !seq nge
+2147483647 ? -Infinity: !lt !le gt ge !eq !seq nlt
+2147483647 ? 2147483647: !lt le !gt ge eq seq nlt
+2147483647 ? -2147483648: !lt !le gt ge !eq !seq nlt
+-2147483648 ? 0: lt le !gt !ge !eq !seq nge
+-2147483648 ? 0: lt le !gt !ge !eq !seq nge
+-2147483648 ? 1: lt le !gt !ge !eq !seq nge
+-2147483648 ? -1: lt le !gt !ge !eq !seq nge
+-2147483648 ? 1.5: lt le !gt !ge !eq !seq nge
+-2147483648 ? NaN: !lt !le !gt !ge !eq !seq nlt nge
+-2147483648 ? Infinity: lt le !gt !ge !eq !seq nge
+-2147483648 ? -Infinity: !lt !le gt ge !eq !seq nlt
+-2147483648 ? 2147483647: lt le !gt !ge !eq !seq nge
+-2147483648 ? -2147483648: !lt le !gt ge eq seq nlt
+loop 150.9951171875 9 4
+uint true false true
+valueOf a
+valueOf b
+valueOf b
+valueOf a
+valueOf b
+valueOf a
+valueOf a
+valueOf b
+valueOf a
+valueOf b
+valueOf a
+valueOf b
+lt le !gt !ge !eq !seq nge
+lt le !gt !ge !eq !seq nge
+!lt !le gt ge !eq !seq nlt
+!lt !le !gt !ge eq !seq nlt nge
+!lt le !gt ge !eq !seq nlt
+!lt !le !gt !ge !eq !seq nlt nge
+!lt le !gt ge eq !seq nlt
+!lt le !gt ge eq !seq nlt
+valueOf a
+valueOf a
+valueOf a
+valueOf a
+valueOf a
+valueOf a
+valueOf a
+valueOf a
+valueOf a
+valueOf a
+valueOf a
+valueOf a
+!lt le !gt ge eq seq nlt
+!lt le !gt ge eq seq nlt
+lt le !gt !ge !eq !seq nge
+null null n snull
+undefined null n !snull
+0 notnull nn !snull
+ notnull nn !snull
+false notnull nn !snull
+NaN notnull nn !snull
+[object Object] notnull nn !snull
+null notnull nn !snull
+child null
+child set
+sum 6
+3.375 3.375 3.75 0.75 -0.75
+6442450941 2147483650 -2147483644 9 2147483644
+x1.5 1.5x x3
+NaN NaN NaN
+valueOf p
+valueOf o
+valueOf o
+valueOf p
+valueOf p
+valueOf o
+200 30 -10
+x -14.8359375
+r 956385313
+0 null
+0 notless
+1 null
+1 less
+2 null
+2 less
+3 obj
+3 notless
+before
+caught valueOf failed
+caught valueOf failed
+different
+not null
