@@ -18,7 +18,7 @@ use crate::avm2::object::{
     ArrayObject, ByteArrayObject, ClassObject, FunctionObject, NamespaceObject, ScriptObject,
     XmlListObject,
 };
-use crate::avm2::op::{LookupSwitch, Op};
+use crate::avm2::op::{Comparison, LookupSwitch, Op};
 use crate::avm2::scope::{Scope, ScopeChain, search_scope_stack};
 use crate::avm2::script::Script;
 use crate::avm2::stack::StackFrame;
@@ -2263,6 +2263,10 @@ impl<'a, 'gc> Activation<'a, 'gc> {
             self.push_stack(result);
             return Ok(());
         }
+        if let (Value::Number(n1), Value::Number(n2)) = (value1, value2) {
+            self.push_stack(n1 * n2);
+            return Ok(());
+        }
         let value2 = value2.coerce_to_number(self)?;
         let value1 = value1.coerce_to_number(self)?;
         self.push_stack(value1 * value2);
@@ -2369,6 +2373,45 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         Ok(())
     }
 
+    #[inline(always)]
+    fn compare_values(
+        &mut self,
+        comparison: Comparison,
+        value1: Value<'gc>,
+        value2: Value<'gc>,
+    ) -> Result<bool, Error<'gc>> {
+        match (value1, value2) {
+            (Value::Integer(a), Value::Integer(b)) => {
+                return Ok(match comparison {
+                    Comparison::LessThan => a < b,
+                    Comparison::LessEquals => a <= b,
+                    Comparison::GreaterThan => a > b,
+                    Comparison::GreaterEquals => a >= b,
+                    Comparison::Equals | Comparison::StrictEquals => a == b,
+                });
+            }
+            (Value::Number(a), Value::Number(b)) => {
+                return Ok(match comparison {
+                    Comparison::LessThan => a < b,
+                    Comparison::LessEquals => a <= b,
+                    Comparison::GreaterThan => a > b,
+                    Comparison::GreaterEquals => a >= b,
+                    Comparison::Equals | Comparison::StrictEquals => a == b,
+                });
+            }
+            _ => {}
+        }
+
+        Ok(match comparison {
+            Comparison::LessThan => value1.abstract_lt(&value2, self)?.unwrap_or(false),
+            Comparison::LessEquals => !value2.abstract_lt(&value1, self)?.unwrap_or(true),
+            Comparison::GreaterThan => value2.abstract_lt(&value1, self)?.unwrap_or(false),
+            Comparison::GreaterEquals => !value1.abstract_lt(&value2, self)?.unwrap_or(true),
+            Comparison::Equals => value1.abstract_eq(&value2, self)?,
+            Comparison::StrictEquals => value1.strict_eq(&value2),
+        })
+    }
+
     fn check_if_true(&mut self) -> bool {
         let value = self.pop_stack();
 
@@ -2378,7 +2421,10 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     fn op_strict_equals(&mut self) -> Result<(), Error<'gc>> {
         let value2 = self.pop_stack();
         let value1 = self.pop_stack();
-        self.push_stack(value1.strict_eq(&value2));
+
+        let result = self.compare_values(Comparison::StrictEquals, value1, value2)?;
+
+        self.push_stack(result);
 
         Ok(())
     }
@@ -2387,7 +2433,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         let value2 = self.pop_stack();
         let value1 = self.pop_stack();
 
-        let result = value1.abstract_eq(&value2, self)?;
+        let result = self.compare_values(Comparison::Equals, value1, value2)?;
 
         self.push_stack(result);
 
@@ -2398,7 +2444,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         let value2 = self.pop_stack();
         let value1 = self.pop_stack();
 
-        let result = !value1.abstract_lt(&value2, self)?.unwrap_or(true);
+        let result = self.compare_values(Comparison::GreaterEquals, value1, value2)?;
 
         self.push_stack(result);
 
@@ -2409,7 +2455,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         let value2 = self.pop_stack();
         let value1 = self.pop_stack();
 
-        let result = value2.abstract_lt(&value1, self)?.unwrap_or(false);
+        let result = self.compare_values(Comparison::GreaterThan, value1, value2)?;
 
         self.push_stack(result);
 
@@ -2420,7 +2466,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         let value2 = self.pop_stack();
         let value1 = self.pop_stack();
 
-        let result = !value2.abstract_lt(&value1, self)?.unwrap_or(true);
+        let result = self.compare_values(Comparison::LessEquals, value1, value2)?;
 
         self.push_stack(result);
 
@@ -2431,7 +2477,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         let value2 = self.pop_stack();
         let value1 = self.pop_stack();
 
-        let result = value1.abstract_lt(&value2, self)?.unwrap_or(false);
+        let result = self.compare_values(Comparison::LessThan, value1, value2)?;
 
         self.push_stack(result);
 
