@@ -100,6 +100,86 @@ use self::scope::Scope;
 const BROADCAST_WHITELIST: [&[u8]; 4] =
     [b"enterFrame", b"exitFrame", b"frameConstructed", b"render"];
 
+/// The objects registered for one broadcast event, in order of registration.
+///
+/// Objects that currently have no listener for the event are kept apart, so
+/// that broadcasts don't have to visit them. They get their old position back
+/// when they are registered again.
+#[derive(Collect, Default)]
+#[collect(no_drop)]
+struct BroadcastReceivers<'gc> {
+    active: Vec<(u64, WeakObject<'gc>)>,
+    dormant: Vec<(u64, WeakObject<'gc>)>,
+    dormant_sweep_len: usize,
+}
+
+impl<'gc> BroadcastReceivers<'gc> {
+    const MIN_DORMANT_SWEEP_LEN: usize = 64;
+
+    fn register(&mut self, object: Object<'gc>, new_position: u64) -> bool {
+        // Note: comparing pointers is correct because GcWeak keeps its allocation alive,
+        // so the pointers can't overlap by accident.
+        let is_object =
+            |(_, entry): &(u64, WeakObject<'gc>)| std::ptr::eq(entry.as_ptr(), object.as_ptr());
+
+        if self.active.iter().any(is_object) {
+            return false;
+        }
+
+        if let Some(index) = self.dormant.iter().position(is_object) {
+            let entry = self.dormant.swap_remove(index);
+            let at = self.index_after(entry.0);
+            self.active.insert(at, entry);
+            return false;
+        }
+
+        self.active.push((new_position, object.downgrade()));
+        true
+    }
+
+    fn index_after(&self, position: u64) -> usize {
+        self.active.partition_point(|(other, _)| *other <= position)
+    }
+
+    /// Returns the first active object after the position `previous`.
+    ///
+    /// Listeners can register objects and run nested broadcasts, which shifts
+    /// the entries. `hint` is only used if it still follows `previous`.
+    fn next(&self, previous: Option<u64>, hint: usize) -> Option<(usize, u64, WeakObject<'gc>)> {
+        let index = match (previous, hint.checked_sub(1)) {
+            (None, _) => 0,
+            (Some(previous), Some(last))
+                if self.active.get(last).is_some_and(|(p, _)| *p == previous) =>
+            {
+                hint
+            }
+            (Some(previous), _) => self.index_after(previous),
+        };
+        self.active
+            .get(index)
+            .map(|&(position, object)| (index + 1, position, object))
+    }
+
+    fn sweep(&mut self, event_name: AvmString<'gc>, mc: &Mutation<'gc>) {
+        let dormant = &mut self.dormant;
+        self.active.retain(|&(position, weak)| {
+            let Some(object) = weak.upgrade(mc) else {
+                return false;
+            };
+            let listens = events::has_listener(object, event_name, mc);
+            if !listens {
+                dormant.push((position, weak));
+            }
+            listens
+        });
+
+        if self.dormant.len() >= self.dormant_sweep_len.max(Self::MIN_DORMANT_SWEEP_LEN) {
+            self.dormant.retain(|(_, weak)| weak.upgrade(mc).is_some());
+            self.dormant_sweep_len = self.dormant.len() * 2;
+        }
+    }
+}
+
 /// The state of an AVM2 interpreter.
 #[derive(Collect)]
 #[collect(no_drop)]
@@ -172,7 +252,9 @@ pub struct Avm2<'gc> {
     /// Certain types of events are "broadcast events" that are emitted on all
     /// constructed objects in order of their creation, whether or not they are
     /// currently present on the display list. This list keeps track of that.
-    broadcast_list: FnvHashMap<AvmString<'gc>, Vec<WeakObject<'gc>>>,
+    broadcast_list: FnvHashMap<AvmString<'gc>, BroadcastReceivers<'gc>>,
+
+    next_broadcast_position: u64,
 
     alias_to_class_map: FnvHashMap<AvmString<'gc>, ClassObject<'gc>>,
     class_to_alias_map: FnvHashMap<Class<'gc>, AvmString<'gc>>,
@@ -230,6 +312,7 @@ impl<'gc> Avm2<'gc> {
             native_custom_constructor_table: Default::default(),
             native_fast_call_list: Default::default(),
             broadcast_list: Default::default(),
+            next_broadcast_position: 0,
 
             alias_to_class_map: Default::default(),
             class_to_alias_map: Default::default(),
@@ -395,17 +478,11 @@ impl<'gc> Avm2<'gc> {
             return;
         }
 
-        let bucket = context.avm2.broadcast_list.entry(event_name).or_default();
-
-        for entry in bucket.iter() {
-            // Note: comparing pointers is correct because GcWeak keeps its allocation alive,
-            // so the pointers can't overlap by accident.
-            if std::ptr::eq(entry.as_ptr(), object.as_ptr()) {
-                return;
-            }
+        let avm2 = &mut *context.avm2;
+        let receivers = avm2.broadcast_list.entry(event_name).or_default();
+        if receivers.register(object, avm2.next_broadcast_position) {
+            avm2.next_broadcast_position += 1;
         }
-
-        bucket.push(object.downgrade());
     }
 
     /// Applies pending worker state changes and dispatches their
@@ -439,23 +516,21 @@ impl<'gc> Avm2<'gc> {
             return;
         }
 
-        let el_length = context
+        let end = context.avm2.next_broadcast_position;
+        let mut previous = None;
+        let mut index = 0;
+
+        while let Some((next_index, position, object)) = context
             .avm2
             .broadcast_list
-            .entry(event_name)
-            .or_default()
-            .len();
+            .get(&event_name)
+            .and_then(|receivers| receivers.next(previous, index))
+            .filter(|&(_, position, _)| position < end)
+        {
+            previous = Some(position);
+            index = next_index;
 
-        for i in 0..el_length {
-            let object = context
-                .avm2
-                .broadcast_list
-                .get(&event_name)
-                .unwrap()
-                .get(i)
-                .copied();
-
-            if let Some(object) = object.and_then(|obj| obj.upgrade(context.gc()))
+            if let Some(object) = object.upgrade(context.gc())
                 && object.is_of_type(on_type.inner_class_definition())
             {
                 let mut activation = Activation::from_nothing(context);
@@ -463,13 +538,11 @@ impl<'gc> Avm2<'gc> {
                 events::broadcast_event(&mut activation, object, event);
             }
         }
-        // Once we're done iterating, remove dead weak references from the list.
-        context
-            .avm2
-            .broadcast_list
-            .entry(event_name)
-            .or_default()
-            .retain(|x| x.upgrade(context.gc_context).is_some());
+
+        let mc = context.gc_context;
+        if let Some(receivers) = context.avm2.broadcast_list.get_mut(&event_name) {
+            receivers.sweep(event_name, mc);
+        }
     }
 
     pub fn lookup_class_for_character(
