@@ -1,0 +1,7 @@
+frame 1
+frame 6: hidden
+frame 8: drawn while hidden
+frame 11: shown
+frame 12: transparent
+frame 14: opaque
+frame 16
