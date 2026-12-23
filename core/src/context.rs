@@ -584,6 +584,8 @@ pub struct RenderContext<'a, 'gc> {
     /// The renderer, used by the display objects to register themselves.
     pub renderer: &'a mut dyn RenderBackend,
 
+    pub video: &'a mut dyn VideoBackend,
+
     /// The command list, used by the display objects to draw themselves.
     pub commands: CommandList,
 
