@@ -1238,6 +1238,7 @@ pub fn render_base<'gc>(
                 video: context.video,
                 commands: CommandList::new(),
                 cache_draws: context.cache_draws,
+                offscreen_bitmaps: None,
                 gc_context: context.gc_context,
                 library: context.library,
                 ui: context.ui,
