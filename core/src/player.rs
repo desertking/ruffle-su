@@ -2081,6 +2081,7 @@ impl Player {
                 renderer: this.renderer.deref_mut(),
                 commands: CommandList::new(),
                 cache_draws: &mut cache_draws,
+                offscreen_bitmaps: None,
                 gc_context,
                 library: &mut gc_root.library,
                 ui: this.ui.deref(),
