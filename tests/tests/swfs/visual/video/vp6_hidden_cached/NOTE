@@ -1,0 +1,7 @@
+An embedded VP6 video inside a clip with cacheAsBitmap. The clip is made
+fully transparent while the video keeps seeking, drawn into a BitmapData
+while transparent, made opaque again, then the video itself is hidden
+and shown again while the clip is half transparent. Every image must show
+the frame the timeline is on, exactly as with eager decoding.
+
+The video frames are the ones of `visual/video/vp6_inter_frames`.
