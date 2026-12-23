@@ -834,6 +834,16 @@ fn abstract_interpret_ops<'gc>(
             Op::GetLocalSlot { .. } | Op::GetLocalSlotSlot { .. } => {
                 stack.push_any(activation)?;
             }
+            Op::GetLocal2 { .. }
+            | Op::GetLocalSlotToLocal { .. }
+            | Op::AddLocal { .. }
+            | Op::SubtractLocal { .. }
+            | Op::MultiplyLocal { .. }
+            | Op::IfCompare { .. }
+            | Op::IfNullish { .. }
+            | Op::IfLocalNullish { .. } => {
+                unreachable!("Fused ops are only created after type-aware optimization")
+            }
             Op::CoerceA => {
                 // This does actually inhibit optimizations in FP
                 stack.pop(activation)?;
