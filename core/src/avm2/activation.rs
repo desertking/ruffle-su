@@ -637,6 +637,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                 Op::Pop => self.op_pop(),
                 Op::Dup => self.op_dup(),
                 Op::GetLocal { index } => self.op_get_local(*index),
+                Op::GetLocal2 { first, second } => self.op_get_local_2(*first, *second),
                 Op::SetLocal { index } => self.op_set_local(*index),
                 Op::StoreLocal { index } => self.op_store_local(*index),
                 Op::Kill { index } => self.op_kill(*index),
@@ -692,6 +693,9 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                 Op::GetDescendants { multiname } => self.op_get_descendants(*multiname),
                 Op::GetSlot { index } => self.op_get_slot(*index),
                 Op::GetLocalSlot { local, slot } => self.op_get_local_slot(*local, *slot as usize),
+                Op::GetLocalSlotToLocal { local, slot, dest } => {
+                    self.op_get_local_slot_to_local(*local, *slot as usize, *dest)
+                }
                 Op::GetLocalSlotSlot {
                     local,
                     first,
@@ -727,6 +731,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                 Op::ConvertO => self.op_convert_o(),
                 Op::ConvertS => self.op_convert_s(),
                 Op::Add { .. } => self.op_add(),
+                Op::AddLocal { index } => self.op_add_local(*index),
                 Op::AddI => self.op_add_i(),
                 Op::BitAnd => self.op_bitand(),
                 Op::BitNot => self.op_bitnot(),
@@ -744,11 +749,13 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                 Op::LShift => self.op_lshift(),
                 Op::Modulo => self.op_modulo(),
                 Op::Multiply => self.op_multiply(),
+                Op::MultiplyLocal { index } => self.op_multiply_local(*index),
                 Op::MultiplyI => self.op_multiply_i(),
                 Op::Negate => self.op_negate(),
                 Op::NegateI => self.op_negate_i(),
                 Op::RShift => self.op_rshift(),
                 Op::Subtract { .. } => self.op_subtract(),
+                Op::SubtractLocal { index } => self.op_subtract_local(*index),
                 Op::SubtractI => self.op_subtract_i(),
                 Op::Swap => self.op_swap(),
                 Op::URShift => self.op_urshift(),
@@ -826,6 +833,51 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                     self.timeout_check()?;
 
                     if !self.check_if_true() {
+                        ip = *offset;
+                    }
+
+                    continue;
+                }
+                Op::IfCompare {
+                    comparison,
+                    jump_if,
+                    offset,
+                } => {
+                    let value2 = self.pop_stack();
+                    let value1 = self.pop_stack();
+
+                    match self.compare_values(*comparison, value1, value2) {
+                        Ok(result) => {
+                            self.timeout_check()?;
+
+                            if result == *jump_if {
+                                ip = *offset;
+                            }
+
+                            continue;
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                Op::IfNullish { jump_if, offset } => {
+                    self.timeout_check()?;
+
+                    let value = self.pop_stack();
+                    if matches!(value, Value::Null | Value::Undefined) == *jump_if {
+                        ip = *offset;
+                    }
+
+                    continue;
+                }
+                Op::IfLocalNullish {
+                    local,
+                    jump_if,
+                    offset,
+                } => {
+                    self.timeout_check()?;
+
+                    let value = self.local_register(*local);
+                    if matches!(value, Value::Null | Value::Undefined) == *jump_if {
                         ip = *offset;
                     }
 
@@ -992,6 +1044,15 @@ impl<'a, 'gc> Activation<'a, 'gc> {
     fn op_get_local(&mut self, register_index: u32) -> Result<(), Error<'gc>> {
         let value = self.local_register(register_index);
         self.push_stack(value);
+
+        Ok(())
+    }
+
+    fn op_get_local_2(&mut self, first: u32, second: u32) -> Result<(), Error<'gc>> {
+        let value1 = self.local_register(first);
+        let value2 = self.local_register(second);
+        self.push_stack(value1);
+        self.push_stack(value2);
 
         Ok(())
     }
@@ -1693,6 +1754,18 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         Ok(())
     }
 
+    fn op_get_local_slot_to_local(
+        &mut self,
+        local: u32,
+        slot: usize,
+        dest: u32,
+    ) -> Result<(), Error<'gc>> {
+        let receiver = self.local_register(local);
+        let value = self.read_slot(receiver, slot)?;
+        self.set_local_register(dest, value);
+        Ok(())
+    }
+
     fn op_get_local_slot_slot(
         &mut self,
         local: u32,
@@ -2042,7 +2115,31 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         let value2 = self.pop_stack();
         let value1 = self.pop_stack();
 
-        let sum_value = match (value1, value2) {
+        let sum_value = self.add_values(value1, value2)?;
+
+        self.push_stack(sum_value);
+
+        Ok(())
+    }
+
+    fn op_add_local(&mut self, index: u32) -> Result<(), Error<'gc>> {
+        let value2 = self.local_register(index);
+        let value1 = self.pop_stack();
+
+        let sum_value = self.add_values(value1, value2)?;
+
+        self.push_stack(sum_value);
+
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn add_values(
+        &mut self,
+        value1: Value<'gc>,
+        value2: Value<'gc>,
+    ) -> Result<Value<'gc>, Error<'gc>> {
+        Ok(match (value1, value2) {
             (Value::Integer(n1), Value::Integer(n2)) => {
                 if let Some(res) = n1.checked_add(n2) {
                     res.into()
@@ -2094,11 +2191,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                     ),
                 }
             }
-        };
-
-        self.push_stack(sum_value);
-
-        Ok(())
+        })
     }
 
     fn op_add_i(&mut self) -> Result<(), Error<'gc>> {
@@ -2253,6 +2346,28 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         let value2 = self.pop_stack();
         let value1 = self.pop_stack();
 
+        let product = self.multiply_values(value1, value2)?;
+        self.push_stack(product);
+
+        Ok(())
+    }
+
+    fn op_multiply_local(&mut self, index: u32) -> Result<(), Error<'gc>> {
+        let value2 = self.local_register(index);
+        let value1 = self.pop_stack();
+
+        let product = self.multiply_values(value1, value2)?;
+        self.push_stack(product);
+
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn multiply_values(
+        &mut self,
+        value1: Value<'gc>,
+        value2: Value<'gc>,
+    ) -> Result<Value<'gc>, Error<'gc>> {
         // note: this exists only to preserve int*int -> int behavior
         // to help int-indexing.
         // Once we get a generic implicit double->int conversion,
@@ -2260,18 +2375,14 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         if let (Value::Integer(n1), Value::Integer(n2)) = (value1, value2)
             && let Some(result) = n1.checked_mul(n2)
         {
-            self.push_stack(result);
-            return Ok(());
+            return Ok(result.into());
         }
         if let (Value::Number(n1), Value::Number(n2)) = (value1, value2) {
-            self.push_stack(n1 * n2);
-            return Ok(());
+            return Ok((n1 * n2).into());
         }
         let value2 = value2.coerce_to_number(self)?;
         let value1 = value1.coerce_to_number(self)?;
-        self.push_stack(value1 * value2);
-
-        Ok(())
+        Ok((value1 * value2).into())
     }
 
     fn op_multiply_i(&mut self) -> Result<(), Error<'gc>> {
@@ -2312,7 +2423,31 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         let value2 = self.pop_stack();
         let value1 = self.pop_stack();
 
-        let sub_value: Value<'gc> = match (value1, value2) {
+        let sub_value = self.subtract_values(value1, value2)?;
+
+        self.push_stack(sub_value);
+
+        Ok(())
+    }
+
+    fn op_subtract_local(&mut self, index: u32) -> Result<(), Error<'gc>> {
+        let value2 = self.local_register(index);
+        let value1 = self.pop_stack();
+
+        let sub_value = self.subtract_values(value1, value2)?;
+
+        self.push_stack(sub_value);
+
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn subtract_values(
+        &mut self,
+        value1: Value<'gc>,
+        value2: Value<'gc>,
+    ) -> Result<Value<'gc>, Error<'gc>> {
+        Ok(match (value1, value2) {
             (Value::Integer(n1), Value::Integer(n2)) => {
                 if let Some(res) = n1.checked_sub(n2) {
                     res.into()
@@ -2328,11 +2463,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
                 let value1 = value1.coerce_to_number(self)?;
                 (value1 - value2).into()
             }
-        };
-
-        self.push_stack(sub_value);
-
-        Ok(())
+        })
     }
 
     fn op_subtract_i(&mut self) -> Result<(), Error<'gc>> {

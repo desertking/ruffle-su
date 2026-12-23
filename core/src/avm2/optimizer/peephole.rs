@@ -1,4 +1,4 @@
-use crate::avm2::op::Op;
+use crate::avm2::op::{Comparison, Op};
 
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -208,6 +208,130 @@ pub fn fuse_peephole(ops: &[Cell<Op<'_>>], jump_targets: &HashSet<usize>, allow_
 
         if !matches!(current_op.get(), Op::Nop) {
             last_op = Some(current_op);
+        }
+    }
+}
+
+fn comparison_of(op: Op<'_>) -> Option<Comparison> {
+    match op {
+        Op::LessThan => Some(Comparison::LessThan),
+        Op::LessEquals => Some(Comparison::LessEquals),
+        Op::GreaterThan => Some(Comparison::GreaterThan),
+        Op::GreaterEquals => Some(Comparison::GreaterEquals),
+        Op::Equals => Some(Comparison::Equals),
+        Op::StrictEquals => Some(Comparison::StrictEquals),
+        _ => None,
+    }
+}
+
+fn branch_of(op: Op<'_>) -> Option<(bool, usize)> {
+    match op {
+        Op::IfTrue { offset } => Some((true, offset)),
+        Op::IfFalse { offset } => Some((false, offset)),
+        _ => None,
+    }
+}
+
+pub fn fuse_superinstructions(
+    ops: &[Cell<Op<'_>>],
+    jump_targets: &HashSet<usize>,
+    exception_boundaries: &HashSet<usize>,
+) {
+    let mut history: Vec<usize> = Vec::with_capacity(4);
+
+    for (i, current_op) in ops.iter().enumerate() {
+        if jump_targets.contains(&i) {
+            history.clear();
+        }
+
+        let current = current_op.get();
+        if current.is_nop() {
+            continue;
+        }
+
+        let previous = |n: usize| -> Option<Op<'_>> {
+            history
+                .len()
+                .checked_sub(n)
+                .map(|index| ops[history[index]].get())
+        };
+
+        let throwing_allowed = |consumed: usize| -> bool {
+            let Some(&first) = history
+                .len()
+                .checked_sub(consumed)
+                .map(|index| &history[index])
+            else {
+                return false;
+            };
+            !exception_boundaries
+                .iter()
+                .any(|&boundary| boundary > first && boundary <= i)
+        };
+
+        let mut consumed = 0;
+        let mut fused = None;
+
+        if let Some((jump_if, offset)) = branch_of(current) {
+            if let (Some(Op::GetLocal { index: local }), Some(Op::PushNull), Some(Op::Equals)) =
+                (previous(3), previous(2), previous(1))
+            {
+                consumed = 3;
+                fused = Some(Op::IfLocalNullish {
+                    local,
+                    jump_if,
+                    offset,
+                });
+            } else if let (Some(Op::PushNull), Some(Op::Equals)) = (previous(2), previous(1)) {
+                consumed = 2;
+                fused = Some(Op::IfNullish { jump_if, offset });
+            } else if let Some(comparison) = previous(1).and_then(comparison_of)
+                && (comparison == Comparison::StrictEquals || throwing_allowed(1))
+            {
+                consumed = 1;
+                fused = Some(Op::IfCompare {
+                    comparison,
+                    jump_if,
+                    offset,
+                });
+            }
+        } else if let Some(Op::GetLocal { index }) = previous(1)
+            && throwing_allowed(1)
+        {
+            fused = match current {
+                Op::Add { .. } => Some(Op::AddLocal { index }),
+                Op::Subtract { .. } => Some(Op::SubtractLocal { index }),
+                Op::Multiply => Some(Op::MultiplyLocal { index }),
+                _ => None,
+            };
+            consumed = 1;
+        } else if let (Some(Op::GetLocalSlot { local, slot }), Op::SetLocal { index: dest }) =
+            (previous(1), current)
+            && throwing_allowed(1)
+        {
+            consumed = 1;
+            fused = Some(Op::GetLocalSlotToLocal { local, slot, dest });
+        }
+
+        if fused.is_none()
+            && let (Some(Op::GetLocal { index: first }), Op::GetLocal { index: second }) =
+                (previous(1), current)
+        {
+            consumed = 1;
+            fused = Some(Op::GetLocal2 { first, second });
+        }
+
+        if let Some(fused) = fused {
+            for _ in 0..consumed {
+                let index = history.pop().expect("History should contain consumed ops");
+                ops[index].set(Op::Nop);
+            }
+            current_op.set(fused);
+        }
+
+        history.push(i);
+        if history.len() > 3 {
+            history.remove(0);
         }
     }
 }

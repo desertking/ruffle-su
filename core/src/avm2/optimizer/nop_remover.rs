@@ -28,6 +28,9 @@ pub fn remove_nops<'gc>(code: &mut Vec<Op<'gc>>, exceptions: &mut [Exception<'gc
         match op {
             Op::IfTrue { offset }
             | Op::IfFalse { offset }
+            | Op::IfCompare { offset, .. }
+            | Op::IfNullish { offset, .. }
+            | Op::IfLocalNullish { offset, .. }
             | Op::Jump { offset }
             | Op::PopJump { offset } => {
                 *offset = offset_vec[*offset];
