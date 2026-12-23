@@ -1,9 +1,10 @@
-use crate::bitmap::PixelRegion;
+use crate::bitmap::{PixelRegion, PixelSnapping};
+use crate::matrix::Matrix;
 use crate::shape_utils::GradientType;
 use crate::tessellator::{DrawType, GRADIENT_LUT_SIZE, Gradient, Mesh};
 use crate::transform::Transform;
 use std::sync::Arc;
-use swf::{GradientInterpolation, GradientSpread};
+use swf::{Color, ColorTransform, GradientInterpolation, GradientSpread};
 
 const SUBPIXEL_BITS: u32 = 8;
 const SUBPIXEL: f32 = (1 << SUBPIXEL_BITS) as f32;
@@ -66,6 +67,7 @@ struct CpuDraw {
     positions: Box<[[f32; 2]]>,
     colors: Box<[(u16, [u8; 4])]>,
     indices: Box<[u16]>,
+    mask_index_count: usize,
 }
 
 impl CpuDraw {
@@ -239,18 +241,337 @@ impl CpuMesh {
                 positions: draw.vertices.iter().map(|v| [v.x, v.y]).collect(),
                 colors: colors.into_boxed_slice(),
                 indices: draw.indices.iter().map(|&index| index as u16).collect(),
+                mask_index_count: (draw.mask_index_count as usize).min(draw.indices.len()),
             });
         }
         Some(Self { draws })
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct CpuBitmap<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: &'a [u8],
+}
+
+impl CpuBitmap<'_> {
+    fn texel(&self, x: i32, y: i32) -> [f32; 4] {
+        let x = x.clamp(0, self.width as i32 - 1) as usize;
+        let y = y.clamp(0, self.height as i32 - 1) as usize;
+        let i = (y * self.width as usize + x) * 4;
+        [
+            self.rgba[i] as f32 / 255.0,
+            self.rgba[i + 1] as f32 / 255.0,
+            self.rgba[i + 2] as f32 / 255.0,
+            self.rgba[i + 3] as f32 / 255.0,
+        ]
+    }
+
+    fn sample(&self, u: f32, v: f32, smoothing: bool) -> [f32; 4] {
+        if !smoothing {
+            return self.texel(u.floor() as i32, v.floor() as i32);
+        }
+        let (u, v) = (u - 0.5, v - 0.5);
+        let (x, y) = (u.floor(), v.floor());
+        let (wx, wy) = (u - x, v - y);
+        let (x, y) = (x as i32, y as i32);
+        let texels = [
+            self.texel(x, y),
+            self.texel(x + 1, y),
+            self.texel(x, y + 1),
+            self.texel(x + 1, y + 1),
+        ];
+        let mut out = [0.0f32; 4];
+        for (c, value) in out.iter_mut().enumerate() {
+            let top = texels[0][c] + (texels[1][c] - texels[0][c]) * wx;
+            let bottom = texels[2][c] + (texels[3][c] - texels[2][c]) * wx;
+            *value = top + (bottom - top) * wy;
+        }
+        out
+    }
+}
+
+#[derive(Debug)]
+pub enum CpuCommand<'a> {
+    Mesh {
+        mesh: &'a CpuMesh,
+        transform: &'a Transform,
+    },
+    Rect {
+        color: Color,
+        matrix: Matrix,
+    },
+    Bitmap {
+        bitmap: CpuBitmap<'a>,
+        transform: &'a Transform,
+        smoothing: bool,
+        pixel_snapping: PixelSnapping,
+    },
+    PushMask,
+    ActivateMask,
+    DeactivateMask,
+    PopMask,
+}
+
+const QUAD_INDICES: [u16; 6] = [0, 1, 2, 0, 2, 3];
+
+#[derive(Clone, Copy)]
+enum PreparedPaint<'a> {
+    Vertex(&'a CpuDraw),
+    Solid([f32; 4]),
+    Gradient(&'a CpuGradient, [f32; 6]),
+    Bitmap {
+        bitmap: CpuBitmap<'a>,
+        map: [f32; 6],
+        smoothing: bool,
+        tinted: bool,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stencil {
+    Ignore,
+    Draw(u8),
+    Test(u8),
+    Clear(u8),
+}
+
+impl Stencil {
+    fn writes_color(self) -> bool {
+        matches!(self, Stencil::Ignore | Stencil::Test(_))
+    }
+}
+
 struct PreparedDraw<'a> {
-    draw: &'a CpuDraw,
+    paint: PreparedPaint<'a>,
+    indices: &'a [u16],
     points: Vec<(i64, i64)>,
     mult: [f32; 4],
     add: [f32; 4],
-    uv_map: Option<[f32; 6]>,
+    stencil: Stencil,
+}
+
+#[derive(Clone, Copy)]
+struct Bounds {
+    min_x: i64,
+    min_y: i64,
+    max_x: i64,
+    max_y: i64,
+}
+
+impl Bounds {
+    const EMPTY: Self = Self {
+        min_x: i64::MAX,
+        min_y: i64::MAX,
+        max_x: i64::MIN,
+        max_y: i64::MIN,
+    };
+
+    fn is_empty(&self) -> bool {
+        self.min_x > self.max_x || self.min_y > self.max_y
+    }
+
+    fn include(&mut self, (x, y): (i64, i64)) {
+        self.min_x = self.min_x.min(x);
+        self.min_y = self.min_y.min(y);
+        self.max_x = self.max_x.max(x);
+        self.max_y = self.max_y.max(y);
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            min_x: self.min_x.min(other.min_x),
+            min_y: self.min_y.min(other.min_y),
+            max_x: self.max_x.max(other.max_x),
+            max_y: self.max_y.max(other.max_y),
+        }
+    }
+
+    fn intersection(self, other: Self) -> Self {
+        Self {
+            min_x: self.min_x.max(other.min_x),
+            min_y: self.min_y.max(other.min_y),
+            max_x: self.max_x.min(other.max_x),
+            max_y: self.max_y.min(other.max_y),
+        }
+    }
+}
+
+struct Preparation<'a> {
+    draws: Vec<PreparedDraw<'a>>,
+    stencil: Stencil,
+    masks: Vec<Bounds>,
+    content: Bounds,
+}
+
+impl<'a> Preparation<'a> {
+    fn add(
+        &mut self,
+        paint: PreparedPaint<'a>,
+        positions: &[[f32; 2]],
+        indices: &'a [u16],
+        matrix: &Matrix,
+        color_transform: &ColorTransform,
+    ) -> Option<()> {
+        let tx = matrix.tx.to_pixels() as f32;
+        let ty = matrix.ty.to_pixels() as f32;
+        let mut points = Vec::with_capacity(positions.len());
+        for &[x, y] in positions {
+            let sx = snap(matrix.a * x + matrix.c * y + tx)?;
+            let sy = snap(matrix.b * x + matrix.d * y + ty)?;
+            points.push((sx, sy));
+        }
+        let mut bounds = Bounds::EMPTY;
+        for &index in indices {
+            bounds.include(points[index as usize]);
+        }
+        match self.stencil {
+            Stencil::Draw(_) => {
+                if let Some(mask) = self.masks.last_mut() {
+                    *mask = mask.union(bounds);
+                }
+            }
+            Stencil::Clear(_) => {}
+            Stencil::Ignore | Stencil::Test(_) => {
+                for mask in &self.masks {
+                    bounds = bounds.intersection(*mask);
+                }
+                if bounds.is_empty() {
+                    return Some(());
+                }
+                self.content = self.content.union(bounds);
+            }
+        }
+        self.draws.push(PreparedDraw {
+            paint,
+            indices,
+            points,
+            mult: color_transform.mult_rgba_normalized(),
+            add: color_transform.add_rgba_normalized(),
+            stencil: self.stencil,
+        });
+        Some(())
+    }
+
+    fn command(&mut self, command: &CpuCommand<'a>) -> Option<()> {
+        match command {
+            CpuCommand::Mesh { mesh, transform } => {
+                check_flat(transform)?;
+                for draw in &mesh.draws {
+                    let paint = match &draw.paint {
+                        CpuPaint::Color => PreparedPaint::Vertex(draw),
+                        CpuPaint::Gradient { matrix, gradient } => {
+                            match uv_map(&transform.matrix, matrix) {
+                                Some(map) => PreparedPaint::Gradient(gradient, map),
+                                None => continue,
+                            }
+                        }
+                    };
+                    let indices = if self.stencil.writes_color() {
+                        &draw.indices[..]
+                    } else {
+                        &draw.indices[..draw.mask_index_count]
+                    };
+                    self.add(
+                        paint,
+                        &draw.positions,
+                        indices,
+                        &transform.matrix,
+                        &transform.color_transform,
+                    )?;
+                }
+            }
+            CpuCommand::Rect { color, matrix } => {
+                let color_transform = ColorTransform::multiply_from(*color);
+                let paint = PreparedPaint::Solid(vertex_color(
+                    [255; 4],
+                    &color_transform.mult_rgba_normalized(),
+                    &color_transform.add_rgba_normalized(),
+                ));
+                self.add(
+                    paint,
+                    &quad(1.0, 1.0),
+                    &QUAD_INDICES,
+                    matrix,
+                    &color_transform,
+                )?;
+            }
+            CpuCommand::Bitmap {
+                bitmap,
+                transform,
+                smoothing,
+                pixel_snapping,
+            } => {
+                check_flat(transform)?;
+                let expected = bitmap.width as usize * bitmap.height as usize * 4;
+                if expected == 0 || bitmap.rgba.len() != expected {
+                    return None;
+                }
+                let mut matrix = transform.matrix;
+                pixel_snapping.apply(&mut matrix);
+                let identity = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+                let Some(map) = uv_map(&matrix, &identity) else {
+                    return Some(());
+                };
+                let paint = PreparedPaint::Bitmap {
+                    bitmap: *bitmap,
+                    map,
+                    smoothing: *smoothing,
+                    tinted: transform.color_transform != ColorTransform::default(),
+                };
+                self.add(
+                    paint,
+                    &quad(bitmap.width as f32, bitmap.height as f32),
+                    &QUAD_INDICES,
+                    &matrix,
+                    &transform.color_transform,
+                )?;
+            }
+            CpuCommand::PushMask => {
+                if !self.stencil.writes_color() {
+                    return None;
+                }
+                self.stencil = Stencil::Draw(u8::try_from(self.masks.len()).ok()?);
+                self.masks.push(Bounds::EMPTY);
+            }
+            CpuCommand::ActivateMask => {
+                self.stencil = Stencil::Test(u8::try_from(self.masks.len()).ok()?);
+            }
+            CpuCommand::DeactivateMask => {
+                self.stencil = Stencil::Clear(u8::try_from(self.masks.len()).ok()?);
+            }
+            CpuCommand::PopMask => {
+                self.masks.pop()?;
+                self.stencil = match self.masks.len() {
+                    0 => Stencil::Ignore,
+                    count => Stencil::Test(count as u8),
+                };
+            }
+        }
+        Some(())
+    }
+}
+
+fn check_flat(transform: &Transform) -> Option<()> {
+    (transform.tz == 0.0 && transform.perspective_projection.is_none()).then_some(())
+}
+
+fn quad(width: f32, height: f32) -> [[f32; 2]; 4] {
+    [[0.0, 0.0], [width, 0.0], [width, height], [0.0, height]]
+}
+
+fn transform_color(color: [f32; 4], mult: &[f32; 4], add: &[f32; 4]) -> [f32; 4] {
+    let alpha = color[3];
+    if alpha <= 0.0 {
+        return color;
+    }
+    let mut out = [color[0] / alpha, color[1] / alpha, color[2] / alpha, alpha];
+    for c in 0..4 {
+        out[c] = (out[c] * mult[c] + add[c]).clamp(0.0, 1.0);
+    }
+    let alpha = out[3];
+    [out[0] * alpha, out[1] * alpha, out[2] * alpha, alpha]
 }
 
 fn snap(value: f32) -> Option<i64> {
@@ -262,8 +583,7 @@ fn snap(value: f32) -> Option<i64> {
     }
 }
 
-fn uv_map(transform: &Transform, matrix: &[[f32; 3]; 3]) -> Option<[f32; 6]> {
-    let m = &transform.matrix;
+fn uv_map(m: &Matrix, matrix: &[[f32; 3]; 3]) -> Option<[f32; 6]> {
     let (a, b, c, d) = (m.a as f64, m.b as f64, m.c as f64, m.d as f64);
     let tx = m.tx.to_pixels();
     let ty = m.ty.to_pixels();
@@ -366,66 +686,42 @@ pub fn rasterize(
     height: u32,
     sample_count: u32,
     max_samples: u64,
-    shapes: &[(&CpuMesh, &Transform)],
+    commands: &[CpuCommand<'_>],
 ) -> Option<PixelRegion> {
     let samples = sample_positions(sample_count)?;
     if pixels.len() != width as usize * height as usize * 4 {
         return None;
     }
 
-    let mut prepared = Vec::new();
-    let mut min_x = i64::MAX;
-    let mut min_y = i64::MAX;
-    let mut max_x = i64::MIN;
-    let mut max_y = i64::MIN;
-    for (mesh, transform) in shapes {
-        if transform.tz != 0.0 || transform.perspective_projection.is_some() {
-            return None;
-        }
-        let m = &transform.matrix;
-        let tx = m.tx.to_pixels() as f32;
-        let ty = m.ty.to_pixels() as f32;
-        let mult = transform.color_transform.mult_rgba_normalized();
-        let add = transform.color_transform.add_rgba_normalized();
-        for draw in &mesh.draws {
-            let mut points = Vec::with_capacity(draw.positions.len());
-            for &[x, y] in &draw.positions {
-                let sx = snap(m.a * x + m.c * y + tx)?;
-                let sy = snap(m.b * x + m.d * y + ty)?;
-                points.push((sx, sy));
-            }
-            for &index in &draw.indices {
-                let (x, y) = points[index as usize];
-                min_x = min_x.min(x);
-                min_y = min_y.min(y);
-                max_x = max_x.max(x);
-                max_y = max_y.max(y);
-            }
-            let uv_map = match &draw.paint {
-                CpuPaint::Color => None,
-                CpuPaint::Gradient { matrix, .. } => match uv_map(transform, matrix) {
-                    Some(map) => Some(map),
-                    None => continue,
-                },
-            };
-            prepared.push(PreparedDraw {
-                draw,
-                points,
-                mult,
-                add,
-                uv_map,
-            });
-        }
+    let mut preparation = Preparation {
+        draws: Vec::with_capacity(commands.len()),
+        stencil: Stencil::Ignore,
+        masks: Vec::new(),
+        content: Bounds::EMPTY,
+    };
+    for command in commands {
+        preparation.command(command)?;
+    }
+    let Preparation {
+        draws: mut prepared,
+        content,
+        ..
+    } = preparation;
+    while prepared
+        .last()
+        .is_some_and(|draw| !draw.stencil.writes_color())
+    {
+        prepared.pop();
     }
 
-    if min_x > max_x {
+    if content.is_empty() {
         return Some(PixelRegion::for_region(0, 0, 0, 0));
     }
     let shift = SUBPIXEL_BITS as i64;
-    let x0 = (min_x >> shift).clamp(0, width as i64);
-    let y0 = (min_y >> shift).clamp(0, height as i64);
-    let x1 = ((max_x >> shift) + 1).clamp(0, width as i64);
-    let y1 = ((max_y >> shift) + 1).clamp(0, height as i64);
+    let x0 = (content.min_x >> shift).clamp(0, width as i64);
+    let y0 = (content.min_y >> shift).clamp(0, height as i64);
+    let x1 = ((content.max_x >> shift) + 1).clamp(0, width as i64);
+    let y1 = ((content.max_y >> shift) + 1).clamp(0, height as i64);
     if x1 <= x0 || y1 <= y0 {
         return Some(PixelRegion::for_region(0, 0, 0, 0));
     }
@@ -452,11 +748,16 @@ pub fn rasterize(
         }
     }
 
+    let mut stencil_buffer = if prepared.iter().all(|draw| draw.stencil == Stencil::Ignore) {
+        Vec::new()
+    } else {
+        vec![0u8; buffer.len()]
+    };
+
     let one = 1i64 << shift;
     let mut sample_offsets = [[0i64; 3]; 16];
     for prepared in &prepared {
-        let draw = prepared.draw;
-        for triangle in draw.indices.as_chunks::<3>().0 {
+        for triangle in prepared.indices.as_chunks::<3>().0 {
             let mut i = triangle.map(|index| index as usize);
             let mut p = i.map(|index| prepared.points[index]);
             let area =
@@ -502,23 +803,29 @@ pub fn rasterize(
                 }
             }
 
-            let mut flat = match &draw.paint {
-                CpuPaint::Color => {
-                    let c0 = draw.color(i[0]);
-                    (c0 == draw.color(i[1]) && c0 == draw.color(i[2]))
-                        .then(|| Source::new(vertex_color(c0, &prepared.mult, &prepared.add)))
+            let mut corners = [[0.0; 4]; 3];
+            let mut flat = match &prepared.paint {
+                PreparedPaint::Vertex(draw) => {
+                    let colors = i.map(|index| draw.color(index));
+                    if colors[0] == colors[1] && colors[0] == colors[2] {
+                        Some(Source::new(vertex_color(
+                            colors[0],
+                            &prepared.mult,
+                            &prepared.add,
+                        )))
+                    } else {
+                        corners =
+                            colors.map(|color| vertex_color(color, &prepared.mult, &prepared.add));
+                        None
+                    }
                 }
-                CpuPaint::Gradient { .. } => None,
+                PreparedPaint::Solid(color) => Some(Source::new(*color)),
+                PreparedPaint::Gradient(..) | PreparedPaint::Bitmap { .. } => None,
             };
 
             let fx = p.map(|v| v.0 as f32 / SUBPIXEL);
             let fy = p.map(|v| v.1 as f32 / SUBPIXEL);
             let det = (fx[1] - fx[0]) * (fy[2] - fy[0]) - (fy[1] - fy[0]) * (fx[2] - fx[0]);
-            let corners = if flat.is_none() && matches!(draw.paint, CpuPaint::Color) {
-                i.map(|index| vertex_color(draw.color(index), &prepared.mult, &prepared.add))
-            } else {
-                [[0.0; 4]; 3]
-            };
 
             for py in py0..py1 {
                 let mut row = [0i64; 3];
@@ -543,7 +850,7 @@ pub fn rasterize(
                 }
                 let row_start = ((py - y0) as usize) * region_width;
                 for px in lo..=hi {
-                    let mask = if px >= inner_lo && px <= inner_hi {
+                    let mut mask = if px >= inner_lo && px <= inner_hi {
                         full_mask
                     } else {
                         let step = (px - px0) * one;
@@ -558,6 +865,33 @@ pub fn rasterize(
                     if mask == 0 {
                         continue;
                     }
+                    let base = (row_start + (px - x0) as usize) * count;
+                    if prepared.stencil != Stencil::Ignore {
+                        let stencil = &mut stencil_buffer[base..base + count];
+                        let reference = match prepared.stencil {
+                            Stencil::Ignore => 0,
+                            Stencil::Draw(value) | Stencil::Test(value) | Stencil::Clear(value) => {
+                                value
+                            }
+                        };
+                        for (s, value) in stencil.iter_mut().enumerate() {
+                            if mask & (1 << s) == 0 {
+                                continue;
+                            }
+                            if *value != reference {
+                                mask &= !(1 << s);
+                                continue;
+                            }
+                            match prepared.stencil {
+                                Stencil::Draw(_) => *value += 1,
+                                Stencil::Clear(_) => *value -= 1,
+                                Stencil::Test(_) | Stencil::Ignore => {}
+                            }
+                        }
+                        if mask == 0 || !prepared.stencil.writes_color() {
+                            continue;
+                        }
+                    }
 
                     let mut computed;
                     let source = match flat.as_mut() {
@@ -565,8 +899,9 @@ pub fn rasterize(
                         None => {
                             let cx = px as f32 + 0.5;
                             let cy = py as f32 + 0.5;
-                            let color = match &draw.paint {
-                                CpuPaint::Color => {
+                            let color = match &prepared.paint {
+                                PreparedPaint::Solid(color) => *color,
+                                PreparedPaint::Vertex(_) => {
                                     let w1 = ((cx - fx[0]) * (fy[2] - fy[0])
                                         - (cy - fy[0]) * (fx[2] - fx[0]))
                                         / det;
@@ -582,11 +917,25 @@ pub fn rasterize(
                                     }
                                     out
                                 }
-                                CpuPaint::Gradient { gradient, .. } => {
-                                    let map = prepared.uv_map.unwrap_or_default();
+                                PreparedPaint::Gradient(gradient, map) => {
                                     let u = map[0] * cx + map[1] * cy + map[2];
                                     let v = map[3] * cx + map[4] * cy + map[5];
                                     gradient.color(u, v, &prepared.mult, &prepared.add)
+                                }
+                                PreparedPaint::Bitmap {
+                                    bitmap,
+                                    map,
+                                    smoothing,
+                                    tinted,
+                                } => {
+                                    let u = map[0] * cx + map[1] * cy + map[2];
+                                    let v = map[3] * cx + map[4] * cy + map[5];
+                                    let color = bitmap.sample(u, v, *smoothing);
+                                    if *tinted {
+                                        transform_color(color, &prepared.mult, &prepared.add)
+                                    } else {
+                                        color
+                                    }
                                 }
                             };
                             computed = Source::new(color);
@@ -594,7 +943,6 @@ pub fn rasterize(
                         }
                     };
 
-                    let base = (row_start + (px - x0) as usize) * count;
                     let pixel = &mut buffer[base..base + count];
                     if mask == full_mask {
                         let first = pixel[0];
@@ -651,9 +999,12 @@ pub fn rasterize(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::matrix::Matrix;
     use crate::tessellator::{Draw, Vertex};
-    use swf::{Color, Twips};
+    use swf::Twips;
+
+    fn mesh_command<'a>(mesh: &'a CpuMesh, transform: &'a Transform) -> CpuCommand<'a> {
+        CpuCommand::Mesh { mesh, transform }
+    }
 
     fn quad_mesh(x0: f32, y0: f32, x1: f32, y1: f32, color: Color) -> CpuMesh {
         let vertex = |x, y| Vertex { x, y, color };
@@ -691,7 +1042,7 @@ mod tests {
                 8,
                 samples,
                 LARGE_CPU_RASTER_SAMPLES,
-                &[(&mesh, &Transform::default())],
+                &[mesh_command(&mesh, &Transform::default())],
             )
             .expect("supported");
             assert!(region.x_min <= 2 && region.x_max >= 6);
@@ -723,7 +1074,7 @@ mod tests {
             8,
             4,
             LARGE_CPU_RASTER_SAMPLES,
-            &[(&mesh, &Transform::default())],
+            &[mesh_command(&mesh, &Transform::default())],
         )
         .expect("supported");
         let reference = pixel(&pixels, 8, 1, 1);
@@ -747,7 +1098,10 @@ mod tests {
             8,
             4,
             LARGE_CPU_RASTER_SAMPLES,
-            &[(&left, &identity), (&right, &identity)],
+            &[
+                mesh_command(&left, &identity),
+                mesh_command(&right, &identity),
+            ],
         )
         .expect("supported");
         for x in 0..6 {
@@ -765,7 +1119,7 @@ mod tests {
             4,
             4,
             LARGE_CPU_RASTER_SAMPLES,
-            &[(&mesh, &Transform::default())],
+            &[mesh_command(&mesh, &Transform::default())],
         )
         .expect("supported");
         assert_eq!(pixel(&pixels, 4, 0, 0), [255; 4]);
@@ -791,7 +1145,7 @@ mod tests {
             6,
             4,
             LARGE_CPU_RASTER_SAMPLES,
-            &[(&mesh, &transform)],
+            &[mesh_command(&mesh, &transform)],
         )
         .expect("supported");
         assert_eq!((region.x_min, region.y_min), (1, 2));
@@ -812,7 +1166,7 @@ mod tests {
                 4,
                 3,
                 LARGE_CPU_RASTER_SAMPLES,
-                &[(&mesh, &Transform::default())]
+                &[mesh_command(&mesh, &Transform::default())]
             )
             .is_none()
         );
@@ -827,7 +1181,7 @@ mod tests {
                 4,
                 4,
                 LARGE_CPU_RASTER_SAMPLES,
-                &[(&mesh, &deep)]
+                &[mesh_command(&mesh, &deep)]
             )
             .is_none()
         );
