@@ -1,0 +1,46 @@
+  exitFrame o0
+  exitFrame o1
+  exitFrame o2
+  exitFrame o3
+  enterFrame o0
+  enterFrame o1
+  enterFrame o2
+  enterFrame o3
+tick 1
+  enterFrame o0
+  enterFrame o1
+  enterFrame o2
+  enterFrame o3
+tick 2
+remove the enterFrame listener of o1 and o2
+  enterFrame o0
+  enterFrame o3
+tick 3
+  exitFrame o0
+  exitFrame o1
+  exitFrame o2
+  exitFrame o3
+  enterFrame o0
+  enterFrame o3
+tick 4
+add o2's listener back, then o1's
+  enterFrame o0
+  enterFrame o1
+  enterFrame o2
+  enterFrame o3
+tick 5
+  enterFrame o0
+  enterFrame o1
+  enterFrame o2
+  enterFrame o3
+tick 6
+remove and immediately re-add o0's listener
+  exitFrame o0
+  exitFrame o1
+  exitFrame o2
+  exitFrame o3
+  enterFrame o0
+  enterFrame o1
+  enterFrame o2
+  enterFrame o3
+tick 7
