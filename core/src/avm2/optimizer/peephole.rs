@@ -335,3 +335,51 @@ pub fn fuse_superinstructions(
         }
     }
 }
+
+fn next_non_nop(ops: &[Cell<Op<'_>>], start: usize) -> Option<usize> {
+    (start..ops.len()).find(|&index| !ops[index].get().is_nop())
+}
+
+pub fn thread_jumps(ops: &[Cell<Op<'_>>], jump_targets: &mut HashSet<usize>) {
+    for i in 0..ops.len() {
+        if !matches!(ops[i].get(), Op::Dup) {
+            continue;
+        }
+        let Some(j) = next_non_nop(ops, i + 1) else {
+            continue;
+        };
+        let Some(k) = next_non_nop(ops, j + 1) else {
+            continue;
+        };
+        if jump_targets.contains(&j)
+            || jump_targets.contains(&k)
+            || (i + 1..j).any(|index| jump_targets.contains(&index))
+            || (j + 1..k).any(|index| jump_targets.contains(&index))
+            || !matches!(ops[k].get(), Op::Pop)
+        {
+            continue;
+        }
+        let (jumps_on_true, target) = match ops[j].get() {
+            Op::IfTrue { offset } => (true, offset),
+            Op::IfFalse { offset } => (false, offset),
+            _ => continue,
+        };
+        let Some(t) = next_non_nop(ops, target) else {
+            continue;
+        };
+        let new_target = match ops[t].get() {
+            Op::IfTrue { offset } if jumps_on_true => offset,
+            Op::IfFalse { offset } if !jumps_on_true => offset,
+            Op::IfTrue { .. } | Op::IfFalse { .. } if t + 1 < ops.len() => t + 1,
+            _ => continue,
+        };
+        ops[i].set(Op::Nop);
+        ops[j].set(if jumps_on_true {
+            Op::IfTrue { offset: new_target }
+        } else {
+            Op::IfFalse { offset: new_target }
+        });
+        ops[k].set(Op::Nop);
+        jump_targets.insert(new_target);
+    }
+}
