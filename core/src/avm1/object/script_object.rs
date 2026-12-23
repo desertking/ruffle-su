@@ -3,10 +3,10 @@ use crate::avm1::error::Error;
 use crate::avm1::function::{ExecutionName, ExecutionReason, FunctionObject};
 use crate::avm1::object::{NativeObject, stage_object};
 use crate::avm1::property::{Attribute, Property};
-use crate::avm1::property_map::{Entry, PropertyMap};
+use crate::avm1::property_map::{self, Entry, PropertyMap};
 use crate::avm1::{ObjectPtr, Value};
 use crate::context::UpdateContext;
-use crate::display_object::{DisplayObject, TDisplayObject as _};
+use crate::display_object::{DisplayObject, TDisplayObject as _, TDisplayObjectContainer as _};
 use crate::ecma_conversions::f64_to_wrapping_i32;
 use crate::string::WStr;
 use crate::string::{AvmString, StringContext};
@@ -15,8 +15,27 @@ use gc_arena::lock::RefLock;
 use gc_arena::{Collect, DynamicRoot, Gc, GcWeak, Mutation, Rootable};
 use ruffle_macros::istr;
 use std::cell::Ref;
+use std::sync::LazyLock;
 
 use super::super_object::SuperObject;
+
+static BUTTON_HANDLERS: LazyLock<[&WStr; 7]> = LazyLock::new(|| {
+    [
+        WStr::from_units(b"onDragOver"),
+        WStr::from_units(b"onDragOut"),
+        WStr::from_units(b"onPress"),
+        WStr::from_units(b"onRelease"),
+        WStr::from_units(b"onReleaseOutside"),
+        WStr::from_units(b"onRollOut"),
+        WStr::from_units(b"onRollOver"),
+    ]
+});
+
+static BUTTON_HANDLER_HASHES: LazyLock<[u64; 7]> =
+    LazyLock::new(|| BUTTON_HANDLERS.map(property_map::hash_key));
+
+static PROTO_HASH: LazyLock<u64> =
+    LazyLock::new(|| property_map::hash_key(WStr::from_units(b"__proto__")));
 
 pub(super) enum LocalProperty<'gc> {
     Getter {
@@ -810,6 +829,50 @@ impl<'gc> Object<'gc> {
 
         // Fallback: display object properties
         dobj.is_some_and(|o| stage_object::has_display_object_property(o, activation, name))
+    }
+
+    pub fn has_button_handler(self, activation: &mut Activation<'_, 'gc>) -> bool {
+        let case_sensitive = activation.is_case_sensitive();
+        let handlers = &*BUTTON_HANDLERS;
+        let hashes = &*BUTTON_HANDLER_HASHES;
+        let proto_hash = *PROTO_HASH;
+        let mut object = self;
+
+        for _ in 0..=255 {
+            while let NativeObject::Super(zuper) = object.native_no_super() {
+                object = zuper.this();
+            }
+            let dobj = object.native_no_super().as_display_object();
+
+            if dobj.is_some_and(|dobj| {
+                dobj.as_container()
+                    .is_some_and(|c| c.has_child_named_any(handlers, case_sensitive))
+            }) {
+                return true;
+            }
+            if dobj.is_some_and(|dobj| dobj.avm1_removed()) {
+                return false;
+            }
+
+            let has_own = {
+                let data = object.0.borrow();
+                handlers.iter().zip(hashes).any(|(name, hash)| {
+                    data.properties
+                        .get_hashed(name, *hash, case_sensitive)
+                        .is_some()
+                })
+            };
+            if has_own {
+                return true;
+            }
+
+            let Value::Object(proto) = object.proto_hashed(proto_hash, activation) else {
+                return false;
+            };
+            object = proto;
+        }
+
+        false
     }
 
     /// Checks if the object has a given named property on itself (and not,

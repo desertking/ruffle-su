@@ -176,6 +176,11 @@ pub trait TDisplayObjectContainer<'gc>:
         self.raw_container().get_name(name, case_sensitive)
     }
 
+    #[no_dynamic]
+    fn has_child_named_any(self, names: &[&WStr], case_sensitive: bool) -> bool {
+        self.raw_container().has_any_name(names, case_sensitive)
+    }
+
     /// Returns the number of children on the render list.
     #[no_dynamic]
     fn num_children(self) -> usize {
@@ -877,6 +882,25 @@ impl<'gc> ChildContainer<'gc> {
                     .copied()
                     .find(|child| child.name().is_some_and(|n| n.eq_ignore_case(name)))
             }
+        }
+    }
+
+    fn has_any_name(&self, names: &[&WStr], case_sensitive: bool) -> bool {
+        let matches = |child: &DisplayObject<'gc>| {
+            child.name().is_some_and(|child_name| {
+                names.iter().any(|name| {
+                    if case_sensitive {
+                        child_name == *name
+                    } else {
+                        child_name.eq_ignore_case(name)
+                    }
+                })
+            })
+        };
+        if self.has_pending_removals {
+            self.depth_list.values().any(matches)
+        } else {
+            self.render_list.iter().any(matches)
         }
     }
 
