@@ -469,6 +469,14 @@ fn translate_region(
     )
 }
 
+#[derive(Clone, Debug)]
+pub struct OffscreenBitmap<'a> {
+    pub handle: BitmapHandle,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: &'a [u8],
+}
+
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct PixelRegion {
     pub x_min: u32,

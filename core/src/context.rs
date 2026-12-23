@@ -16,6 +16,7 @@ use crate::backend::{
     storage::StorageBackend,
     ui::UiBackend,
 };
+use crate::bitmap::bitmap_data::BitmapData;
 use crate::config::NetworkingAccessMode;
 use crate::context_menu::ContextMenuState;
 use crate::display_object::{
@@ -591,6 +592,8 @@ pub struct RenderContext<'a, 'gc> {
 
     /// Any offscreen draws that should be used to redraw a cacheAsBitmap
     pub cache_draws: &'a mut Vec<BitmapCacheEntry>,
+
+    pub offscreen_bitmaps: Option<&'a mut Vec<BitmapData<'gc>>>,
 
     /// The GC context, used to perform any `Gc` writes that must occur during rendering.
     pub gc_context: &'gc Mutation<'gc>,

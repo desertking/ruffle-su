@@ -189,7 +189,7 @@ package {
         private function afterGpu():void {
             var bmd:BitmapData = new BitmapData(60, 60, true, 0);
             bmd.draw(solid(), translated(1, 1));
-            bmd.applyFilter(bmd, bmd.rect, new Point(0, 0), new BlurFilter(2, 2, 1));
+            bmd.applyFilter(bmd, bmd.rect, new Point(0, 0), new BlurFilter(2, 2, 3));
             bmd.draw(winding(), translated(0.5, 0.5));
             report("after_gpu", bmd);
             show(bmd);

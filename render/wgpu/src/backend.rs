@@ -19,11 +19,14 @@ use ruffle_render::backend::{
 };
 use ruffle_render::backend::{RenderBackend, ShapeHandle, ViewportDimensions};
 use ruffle_render::bitmap::{
-    Bitmap, BitmapFormat, BitmapHandle, BitmapSource, PixelRegion, RgbaBufRead, SyncHandle,
+    Bitmap, BitmapFormat, BitmapHandle, BitmapSource, OffscreenBitmap, PixelRegion, RgbaBufRead,
+    SyncHandle,
 };
 use ruffle_render::commands::{Command, CommandList};
+use ruffle_render::cpu_filter::{self, LARGE_CPU_FILTER_COST, SMALL_CPU_FILTER_COST};
 use ruffle_render::cpu_raster::{
-    self, CpuMesh, LARGE_CPU_RASTER_SAMPLES, MAX_CPU_MESH_VERTICES, SMALL_CPU_RASTER_SAMPLES,
+    self, CpuBitmap, CpuCommand, CpuMesh, LARGE_CPU_RASTER_SAMPLES, MAX_CPU_MESH_VERTICES,
+    SMALL_CPU_RASTER_SAMPLES,
 };
 use ruffle_render::error::Error as BitmapError;
 use ruffle_render::filters::Filter;
@@ -1048,19 +1051,51 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
     fn render_offscreen_cpu(
         &mut self,
         commands: &CommandList,
+        bitmaps: &[OffscreenBitmap<'_>],
         quality: StageQuality,
         width: u32,
         height: u32,
         rgba: &mut [u8],
     ) -> Option<PixelRegion> {
-        let mut shapes = Vec::with_capacity(commands.commands.len());
+        let mut cpu_commands = Vec::with_capacity(commands.commands.len());
         for command in &commands.commands {
-            match command {
-                Command::RenderShape { shape, transform } => {
-                    shapes.push((as_mesh(shape).cpu.as_ref()?, transform));
+            cpu_commands.push(match command {
+                Command::RenderShape { shape, transform } => CpuCommand::Mesh {
+                    mesh: as_mesh(shape).cpu.as_ref()?,
+                    transform,
+                },
+                Command::RenderBitmap {
+                    bitmap,
+                    transform,
+                    smoothing,
+                    pixel_snapping,
+                    region,
+                } => {
+                    let source = bitmaps.iter().find(|source| source.handle == *bitmap)?;
+                    if *region != PixelRegion::for_whole_size(source.width, source.height) {
+                        return None;
+                    }
+                    CpuCommand::Bitmap {
+                        bitmap: CpuBitmap {
+                            width: source.width,
+                            height: source.height,
+                            rgba: source.rgba,
+                        },
+                        transform,
+                        smoothing: *smoothing,
+                        pixel_snapping: *pixel_snapping,
+                    }
                 }
+                Command::DrawRect { color, matrix } => CpuCommand::Rect {
+                    color: *color,
+                    matrix: *matrix,
+                },
+                Command::PushMask => CpuCommand::PushMask,
+                Command::ActivateMask => CpuCommand::ActivateMask,
+                Command::DeactivateMask => CpuCommand::DeactivateMask,
+                Command::PopMask => CpuCommand::PopMask,
                 _ => return None,
-            }
+            });
         }
         let sample_count = supported_sample_count(
             &self.descriptors.adapter,
@@ -1072,8 +1107,14 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         } else {
             SMALL_CPU_RASTER_SAMPLES
         };
-        let region =
-            cpu_raster::rasterize(rgba, width, height, sample_count, max_samples, &shapes)?;
+        let region = cpu_raster::rasterize(
+            rgba,
+            width,
+            height,
+            sample_count,
+            max_samples,
+            &cpu_commands,
+        )?;
         if region.width() as u64 * region.height() as u64 * sample_count as u64
             > SMALL_CPU_RASTER_SAMPLES
         {
@@ -1081,6 +1122,26 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         }
         ruffle_render::perf_counters::record_cpu_draw();
         Some(region)
+    }
+
+    fn apply_filter_cpu(
+        &mut self,
+        filter: &Filter,
+        rgba: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Option<Vec<u8>> {
+        let cost = cpu_filter::cost(filter, width, height)?;
+        let large = cost > SMALL_CPU_FILTER_COST;
+        if cost > LARGE_CPU_FILTER_COST || (large && self.cpu_raster_credit == 0) {
+            return None;
+        }
+        let result = cpu_filter::apply(filter, rgba, width, height)?;
+        if large {
+            self.cpu_raster_credit -= 1;
+        }
+        ruffle_render::perf_counters::record_cpu_draw();
+        Some(result)
     }
 
     fn is_filter_supported(&self, filter: &Filter) -> bool {

@@ -1,6 +1,8 @@
 pub mod null;
 
-use crate::bitmap::{Bitmap, BitmapHandle, BitmapSource, PixelRegion, RgbaBufRead, SyncHandle};
+use crate::bitmap::{
+    Bitmap, BitmapHandle, BitmapSource, OffscreenBitmap, PixelRegion, RgbaBufRead, SyncHandle,
+};
 use crate::commands::CommandList;
 use crate::error::Error;
 use crate::filters::Filter;
@@ -79,11 +81,22 @@ pub trait RenderBackend: Any {
     fn render_offscreen_cpu(
         &mut self,
         _commands: &CommandList,
+        _bitmaps: &[OffscreenBitmap<'_>],
         _quality: StageQuality,
         _width: u32,
         _height: u32,
         _rgba: &mut [u8],
     ) -> Option<PixelRegion> {
+        None
+    }
+
+    fn apply_filter_cpu(
+        &mut self,
+        _filter: &Filter,
+        _rgba: &[u8],
+        _width: u32,
+        _height: u32,
+    ) -> Option<Vec<u8>> {
         None
     }
 

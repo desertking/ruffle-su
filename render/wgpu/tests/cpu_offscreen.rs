@@ -1,8 +1,11 @@
 use ruffle_render::backend::{RenderBackend, ShapeHandle};
 use ruffle_render::bitmap::{
-    Bitmap, BitmapFormat, BitmapHandle, BitmapSize, BitmapSource, PixelRegion,
+    Bitmap, BitmapFormat, BitmapHandle, BitmapSize, BitmapSource, OffscreenBitmap, PixelRegion,
+    PixelSnapping, SyncHandle,
 };
 use ruffle_render::commands::{CommandHandler, CommandList};
+use ruffle_render::cpu_filter;
+use ruffle_render::filters::Filter;
 use ruffle_render::matrix::Matrix;
 use ruffle_render::quality::StageQuality;
 use ruffle_render::shape_utils::{DistilledShape, DrawCommand, DrawPath, FillRule};
@@ -12,7 +15,8 @@ use ruffle_render_wgpu::target::TextureTarget;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use swf::{
-    Color, ColorTransform, FillStyle, Fixed8, Fixed16, Gradient, GradientInterpolation,
+    BlurFilter, BlurFilterFlags, Color, ColorTransform, DropShadowFilter, DropShadowFilterFlags,
+    FillStyle, Fixed8, Fixed16, GlowFilter, GlowFilterFlags, Gradient, GradientInterpolation,
     GradientRecord, GradientSpread, LineCapStyle, LineJoinStyle, LineStyle, Point, Rectangle,
     Twips,
 };
@@ -364,7 +368,14 @@ fn render_gpu(
     let sync = renderer
         .render_offscreen(handle, commands, quality, region)
         .expect("offscreen rendering");
-    let result = RefCell::new(vec![0u8; initial.len()]);
+    read_back(renderer, sync)
+}
+
+fn read_back(
+    renderer: &mut WgpuRenderBackend<TextureTarget>,
+    sync: Box<dyn SyncHandle>,
+) -> Vec<u8> {
+    let result = RefCell::new(vec![0u8; (SIZE * SIZE * 4) as usize]);
     renderer
         .resolve_sync_handle(
             sync,
@@ -413,6 +424,48 @@ fn compare(gpu: &[u8], cpu: &[u8]) -> Difference {
     }
 }
 
+fn check_commands(
+    renderer: &mut WgpuRenderBackend<TextureTarget>,
+    name: &str,
+    commands: CommandList,
+    bitmaps: &[OffscreenBitmap<'_>],
+    quality: StageQuality,
+    kind: u8,
+    max_diff: u8,
+) -> usize {
+    let initial = background(kind);
+    let mut cpu = initial.clone();
+    let region = renderer
+        .render_offscreen_cpu(&commands, bitmaps, quality, SIZE, SIZE, &mut cpu)
+        .unwrap_or_else(|| panic!("{name}: CPU path refused {quality:?}"));
+    let gpu = render_gpu(renderer, &initial, commands, quality);
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let inside =
+                x >= region.x_min && x < region.x_max && y >= region.y_min && y < region.y_max;
+            if !inside {
+                let i = ((y * SIZE + x) * 4) as usize;
+                assert_eq!(
+                    gpu[i..i + 4],
+                    initial[i..i + 4],
+                    "{name}: GPU changed ({x}, {y}) outside of the CPU region"
+                );
+            }
+        }
+    }
+    let diff = compare(&gpu, &cpu);
+    assert_eq!(
+        diff.coverage_mismatch, 0,
+        "{name} {quality:?} bg{kind}: transparent coverage differs"
+    );
+    assert!(
+        diff.max <= max_diff,
+        "{name} {quality:?} bg{kind}: difference {} too large",
+        diff.max
+    );
+    diff.above_one
+}
+
 fn run_scene(name: &str, shapes: Vec<DistilledShape<'static>>, max_diff: u8, per_mille: usize) {
     let mut renderer = match WgpuRenderBackend::for_offscreen(
         (SIZE, SIZE),
@@ -446,40 +499,9 @@ fn run_scene(name: &str, shapes: Vec<DistilledShape<'static>>, max_diff: u8, per
                 for handle in &handles {
                     commands.render_shape(handle.clone(), transform.clone());
                 }
-                let initial = background(kind);
-                let mut cpu = initial.clone();
-                let region = renderer
-                    .render_offscreen_cpu(&commands, quality, SIZE, SIZE, &mut cpu)
-                    .unwrap_or_else(|| panic!("{name}: CPU path refused {quality:?}"));
-                let gpu = render_gpu(&mut renderer, &initial, commands, quality);
-                for y in 0..SIZE {
-                    for x in 0..SIZE {
-                        let inside = x >= region.x_min
-                            && x < region.x_max
-                            && y >= region.y_min
-                            && y < region.y_max;
-                        if !inside {
-                            let i = ((y * SIZE + x) * 4) as usize;
-                            assert_eq!(
-                                gpu[i..i + 4],
-                                initial[i..i + 4],
-                                "{name}: GPU changed ({x}, {y}) outside of the CPU region"
-                            );
-                        }
-                    }
-                }
-                let diff = compare(&gpu, &cpu);
-                assert_eq!(
-                    diff.coverage_mismatch, 0,
-                    "{name} {quality:?} bg{kind}: transparent coverage differs"
-                );
-                assert!(
-                    diff.max <= max_diff,
-                    "{name} {quality:?} bg{kind}: difference {} too large",
-                    diff.max
-                );
+                total_above_one +=
+                    check_commands(&mut renderer, name, commands, &[], quality, kind, max_diff);
                 total_pixels += (SIZE * SIZE) as usize;
-                total_above_one += diff.above_one;
             }
         }
     }
@@ -520,18 +542,21 @@ fn cpu_offscreen_refuses_unsupported_commands() {
     let handle = renderer.register_shape(solid_shapes().remove(0), &NoBitmaps);
     let initial = background(2);
 
-    let mut with_rect = CommandList::new();
-    with_rect.render_shape(handle.clone(), Transform::default());
-    with_rect.draw_rect(Color::from_rgba(0xFF00_0000), Matrix::IDENTITY);
+    let bitmap = renderer
+        .register_bitmap(Bitmap::new(SIZE, SIZE, BitmapFormat::Rgba, initial.clone()))
+        .expect("bitmap registration");
+    let mut with_unknown_bitmap = CommandList::new();
+    with_unknown_bitmap.render_bitmap(
+        bitmap,
+        Transform::default(),
+        false,
+        PixelSnapping::Never,
+        PixelRegion::for_whole_size(SIZE, SIZE),
+    );
 
-    let mut with_mask = CommandList::new();
-    with_mask.push_mask();
-    with_mask.render_shape(handle.clone(), Transform::default());
-    with_mask.activate_mask();
-    with_mask.render_shape(handle.clone(), Transform::default());
-    with_mask.deactivate_mask();
-    with_mask.render_shape(handle.clone(), Transform::default());
-    with_mask.pop_mask();
+    let mut with_line = CommandList::new();
+    with_line.render_shape(handle.clone(), Transform::default());
+    with_line.draw_line(Color::from_rgba(0xFF00_0000), Matrix::IDENTITY);
 
     let mut with_depth = CommandList::new();
     with_depth.render_shape(
@@ -542,11 +567,11 @@ fn cpu_offscreen_refuses_unsupported_commands() {
         },
     );
 
-    for commands in [with_rect, with_mask, with_depth] {
+    for commands in [with_unknown_bitmap, with_line, with_depth] {
         let mut pixels = initial.clone();
         assert!(
             renderer
-                .render_offscreen_cpu(&commands, StageQuality::High, SIZE, SIZE, &mut pixels)
+                .render_offscreen_cpu(&commands, &[], StageQuality::High, SIZE, SIZE, &mut pixels)
                 .is_none()
         );
         assert_eq!(pixels, initial);
@@ -584,7 +609,14 @@ fn cpu_offscreen_takes_large_draws_only_after_readbacks() {
 
     assert!(
         renderer
-            .render_offscreen_cpu(&commands, StageQuality::High, large, large, &mut pixels)
+            .render_offscreen_cpu(
+                &commands,
+                &[],
+                StageQuality::High,
+                large,
+                large,
+                &mut pixels
+            )
             .is_none()
     );
 
@@ -594,8 +626,333 @@ fn cpu_offscreen_takes_large_draws_only_after_readbacks() {
     render_gpu(&mut renderer, &initial, small, StageQuality::High);
 
     let region = renderer
-        .render_offscreen_cpu(&commands, StageQuality::High, large, large, &mut pixels)
+        .render_offscreen_cpu(
+            &commands,
+            &[],
+            StageQuality::High,
+            large,
+            large,
+            &mut pixels,
+        )
         .expect("large draw after a readback");
     assert_eq!(region.width(), large);
     assert_eq!(region.height(), large);
+}
+
+fn scene_renderer(name: &str) -> Option<WgpuRenderBackend<TextureTarget>> {
+    WgpuRenderBackend::for_offscreen((SIZE, SIZE), wgpu::Backends::all(), Default::default())
+        .inspect_err(|e| eprintln!("Skipping {name}: no wgpu adapter ({e})"))
+        .ok()
+}
+
+fn scaled(x: f32, y: f32, tx: f64, ty: f64) -> Matrix {
+    Matrix {
+        a: x,
+        d: y,
+        tx: Twips::from_pixels(tx),
+        ty: Twips::from_pixels(ty),
+        ..Matrix::IDENTITY
+    }
+}
+
+#[test]
+fn cpu_offscreen_matches_gpu_masks_and_rects() {
+    let Some(mut renderer) = scene_renderer("masks") else {
+        return;
+    };
+    let content = renderer.register_shape(gradient_shapes().remove(0), &NoBitmaps);
+    let mask = renderer.register_shape(
+        shape(
+            20,
+            vec![
+                fill(
+                    FillStyle::Color(Color::from_rgba(0x4000_0000)),
+                    star(48.0, 48.0, 40.0),
+                    FillRule::NonZero,
+                ),
+                stroke(
+                    LineStyle::new()
+                        .with_width(Twips::from_pixels(6.0))
+                        .with_color(Color::from_rgba(0xFF00_0000)),
+                    circle(48.0, 48.0, 44.0),
+                    true,
+                ),
+            ],
+        ),
+        &NoBitmaps,
+    );
+    for quality in [StageQuality::Low, StageQuality::High] {
+        for kind in 0..3 {
+            for transform in transforms() {
+                let clip = scaled(40.5, 60.25, 30.0, 12.3);
+                let color = Color::from_rgba(0x9040_C080);
+                let mut commands = CommandList::new();
+                commands.push_mask();
+                commands.draw_rect(Color::BLACK, clip);
+                commands.activate_mask();
+                commands.render_shape(content.clone(), transform.clone());
+                commands.push_mask();
+                commands.render_shape(mask.clone(), Transform::default());
+                commands.render_shape(mask.clone(), transform.clone());
+                commands.activate_mask();
+                commands.draw_rect(color, scaled(90.0, 50.0, 2.0, 20.0));
+                commands.deactivate_mask();
+                commands.render_shape(mask.clone(), Transform::default());
+                commands.render_shape(mask.clone(), transform);
+                commands.pop_mask();
+                commands.draw_rect(color, scaled(10.0, 10.0, 25.0, 40.0));
+                commands.deactivate_mask();
+                commands.draw_rect(Color::BLACK, clip);
+                commands.pop_mask();
+                commands.draw_rect(color, scaled(8.5, 9.5, 80.0, 80.0));
+                check_commands(&mut renderer, "masks", commands, &[], quality, kind, 8);
+            }
+        }
+    }
+}
+
+#[test]
+fn cpu_offscreen_empty_mask_hides_everything() {
+    let Some(mut renderer) = scene_renderer("empty mask") else {
+        return;
+    };
+    let mut commands = CommandList::new();
+    commands.push_mask();
+    commands.activate_mask();
+    commands.draw_rect(Color::BLACK, scaled(50.0, 50.0, 10.0, 10.0));
+    commands.deactivate_mask();
+    commands.pop_mask();
+    check_commands(
+        &mut renderer,
+        "empty mask",
+        commands,
+        &[],
+        StageQuality::High,
+        1,
+        0,
+    );
+}
+
+fn test_bitmap(width: u32, height: u32) -> Vec<u8> {
+    let mut pixels = Vec::new();
+    for y in 0..height {
+        for x in 0..width {
+            let alpha = [255, 255, 128, 40, 0][((x / 3 + y / 2) % 5) as usize];
+            for value in [x * 9 % 256, y * 14 % 256, (x * y) % 256] {
+                pixels.push((value * alpha / 255) as u8);
+            }
+            pixels.push(alpha as u8);
+        }
+    }
+    pixels
+}
+
+#[test]
+fn cpu_offscreen_matches_gpu_bitmaps() {
+    let Some(mut renderer) = scene_renderer("bitmaps") else {
+        return;
+    };
+    let (width, height) = (33, 21);
+    let pixels = test_bitmap(width, height);
+    let handle = renderer
+        .register_bitmap(Bitmap::new(
+            width,
+            height,
+            BitmapFormat::Rgba,
+            pixels.clone(),
+        ))
+        .expect("bitmap registration");
+    let bitmaps = [OffscreenBitmap {
+        handle: handle.clone(),
+        width,
+        height,
+        rgba: &pixels,
+    }];
+    let matrices = [
+        scaled(1.0, 1.0, 12.0, 8.0),
+        scaled(1.0, 1.0, 12.3, 8.6),
+        scaled(2.13, 1.71, -9.05, 5.35),
+        scaled(-1.37, 0.77, 80.15, 40.15),
+        Matrix {
+            a: 1.21,
+            b: 0.67,
+            c: -0.59,
+            d: 1.43,
+            tx: Twips::from_pixels(30.2),
+            ty: Twips::from_pixels(10.7),
+        },
+    ];
+    let tint = ColorTransform {
+        r_multiply: Fixed8::from_f32(0.5),
+        a_multiply: Fixed8::from_f32(0.7),
+        b_add: 60,
+        ..Default::default()
+    };
+    let mut above_one = 0;
+    let mut total = 0;
+    for quality in [StageQuality::Low, StageQuality::High] {
+        for matrix in matrices {
+            for color_transform in [ColorTransform::default(), tint] {
+                for smoothing in [false, true] {
+                    for snapping in [PixelSnapping::Never, PixelSnapping::Always] {
+                        let transform = Transform {
+                            matrix,
+                            color_transform,
+                            ..Default::default()
+                        };
+                        let mut commands = CommandList::new();
+                        commands.render_bitmap(
+                            handle.clone(),
+                            transform,
+                            smoothing,
+                            snapping,
+                            PixelRegion::for_whole_size(width, height),
+                        );
+                        above_one += check_commands(
+                            &mut renderer,
+                            &format!("bitmap {matrix:?} smooth={smoothing} {snapping:?}"),
+                            commands,
+                            &bitmaps,
+                            quality,
+                            2,
+                            4,
+                        );
+                        total += (SIZE * SIZE) as usize;
+                    }
+                }
+            }
+        }
+    }
+    assert!(above_one * 100 <= total, "{above_one} of {total} differ");
+}
+
+fn filter_gpu(
+    renderer: &mut WgpuRenderBackend<TextureTarget>,
+    source: &[u8],
+    filter: Filter,
+) -> Vec<u8> {
+    let mut register = |pixels: Vec<u8>| {
+        renderer
+            .register_bitmap(Bitmap::new(SIZE, SIZE, BitmapFormat::Rgba, pixels))
+            .expect("bitmap registration")
+    };
+    let handle = register(source.to_vec());
+    let target = register(vec![0; source.len()]);
+    let sync = renderer
+        .apply_filter(handle, (0, 0), (SIZE, SIZE), target, (0, 0), filter)
+        .expect("filter");
+    read_back(renderer, sync)
+}
+
+#[test]
+fn cpu_filters_match_gpu() {
+    let Some(mut renderer) = scene_renderer("filters") else {
+        return;
+    };
+    let handle = renderer.register_shape(solid_shapes().remove(0), &NoBitmaps);
+    let mut commands = CommandList::new();
+    commands.render_shape(handle, Transform::default());
+    let source = render_gpu(&mut renderer, &background(0), commands, StageQuality::High);
+
+    let sizes = [
+        (1.0, 1.0),
+        (2.0, 2.0),
+        (3.0, 5.0),
+        (4.5, 1.0),
+        (6.0, 6.0),
+        (10.7, 13.2),
+        (40.0, 30.0),
+    ];
+    for (x, y) in sizes {
+        let (blur_x, blur_y) = (Fixed16::from_f32(x), Fixed16::from_f32(y));
+        for passes in [1, 2, 3] {
+            let mut filters = vec![(
+                Filter::BlurFilter(BlurFilter {
+                    blur_x,
+                    blur_y,
+                    flags: BlurFilterFlags::from_passes(passes),
+                }),
+                3,
+            )];
+            for strength in [1.0, 3.5] {
+                for bits in 0..8 {
+                    let mut flags = GlowFilterFlags::from_passes(passes);
+                    flags.set(GlowFilterFlags::INNER_GLOW, bits & 1 != 0);
+                    flags.set(GlowFilterFlags::KNOCKOUT, bits & 2 != 0);
+                    flags.set(GlowFilterFlags::COMPOSITE_SOURCE, bits & 4 != 0);
+                    filters.push((
+                        Filter::GlowFilter(GlowFilter {
+                            color: Color::from_rgba(0xC0FF_8020),
+                            blur_x,
+                            blur_y,
+                            strength: Fixed8::from_f32(strength),
+                            flags,
+                        }),
+                        (3.0 * strength) as u8 + 1,
+                    ));
+                }
+            }
+            filters.push((
+                Filter::DropShadowFilter(DropShadowFilter {
+                    color: Color::from_rgba(0xFF20_4060),
+                    blur_x,
+                    blur_y,
+                    angle: Fixed16::from_f32(0.8),
+                    distance: Fixed16::from_f32(5.3),
+                    strength: Fixed8::from_f32(1.0),
+                    flags: DropShadowFilterFlags::from_passes(passes)
+                        | DropShadowFilterFlags::COMPOSITE_SOURCE,
+                }),
+                4,
+            ));
+            for (filter, max_diff) in filters {
+                let cpu = cpu_filter::apply(&filter, &source, SIZE, SIZE).expect("CPU filter");
+                let gpu = filter_gpu(&mut renderer, &source, filter.clone());
+                let max = gpu
+                    .iter()
+                    .zip(&cpu)
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max()
+                    .unwrap_or(0);
+                assert!(max <= max_diff, "{filter:?}: difference {max}");
+            }
+        }
+    }
+}
+
+#[test]
+fn cpu_filters_take_large_sources_only_after_readbacks() {
+    let Some(mut renderer) = scene_renderer("filter budget") else {
+        return;
+    };
+    let filter = Filter::BlurFilter(BlurFilter {
+        blur_x: Fixed16::from_f32(4.0),
+        blur_y: Fixed16::from_f32(4.0),
+        flags: BlurFilterFlags::from_passes(1),
+    });
+    let small = vec![255u8; 32 * 32 * 4];
+    let large = vec![255u8; 200 * 200 * 4];
+    let huge = vec![255u8; 800 * 450 * 4];
+    assert!(renderer.apply_filter_cpu(&filter, &small, 32, 32).is_some());
+    assert!(
+        renderer
+            .apply_filter_cpu(&filter, &large, 200, 200)
+            .is_none()
+    );
+    render_gpu(
+        &mut renderer,
+        &background(0),
+        CommandList::new(),
+        StageQuality::High,
+    );
+    assert!(
+        renderer
+            .apply_filter_cpu(&filter, &large, 200, 200)
+            .is_some()
+    );
+    assert!(
+        renderer
+            .apply_filter_cpu(&filter, &huge, 800, 450)
+            .is_none()
+    );
 }
