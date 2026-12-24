@@ -10,8 +10,8 @@ use crate::target::{MaybeOwnedBuffer, TextureTarget};
 use crate::target::{RenderTargetFrame, TextureBufferInfo};
 use crate::utils::{BufferDimensions, run_copy_pipeline, supported_sample_count};
 use crate::{
-    Descriptors, Error, QueueSyncHandle, RenderTarget, SwapChainTarget, Texture, as_texture,
-    format_list, get_backend_names,
+    Descriptors, Error, QueueSyncHandle, RenderTarget, SUBMISSION_EPOCH, SwapChainTarget, Texture,
+    as_texture, as_unused_texture, format_list, get_backend_names,
 };
 use image::imageops::FilterType;
 use ruffle_render::backend::{
@@ -40,6 +40,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use swf::{Color, Twips};
 use tracing::instrument;
 use wgpu::SubmissionIndex;
@@ -752,6 +753,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             clamped_linear: Default::default(),
             clamped_nearest: Default::default(),
             copy_count: Cell::new(0),
+            last_use: Cell::new(0),
         }));
 
         Ok(handle)
@@ -770,7 +772,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             return Ok(());
         }
 
-        let texture = as_texture(handle);
+        let texture = as_unused_texture(handle);
 
         let mut bitmap = bitmap.to_rgba();
         if self.clamp_bitmap(&mut bitmap) {
@@ -785,7 +787,10 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             depth_or_array_layers: 1,
         };
 
-        self.active_frame.submit_direct(&self.descriptors);
+        let bytes = 4 * region.width() as u64 * region.height() as u64;
+        if self.active_frame.may_use(texture) || !self.active_frame.can_defer_upload(bytes) {
+            self.active_frame.submit_direct(&self.descriptors);
+        }
         self.descriptors.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture: &texture.texture,
@@ -1311,6 +1316,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                     clamped_linear: Default::default(),
                     clamped_nearest: Default::default(),
                     copy_count: Cell::new(0),
+                    last_use: Cell::new(0),
                 }))
             }
         };
@@ -1463,6 +1469,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             clamped_linear: Default::default(),
             clamped_nearest: Default::default(),
             copy_count: Cell::new(0),
+            last_use: Cell::new(0),
         })))
     }
 
@@ -1576,10 +1583,13 @@ pub struct ActiveFrame {
     pub staging_belt: wgpu::util::StagingBelt,
     pub command_encoder: wgpu::CommandEncoder,
     draws_since_flush: u32,
+    epoch: u64,
+    uploaded_since_submit: u64,
 }
 
 impl ActiveFrame {
     const MAX_DRAWS_PER_FLUSH: u32 = 100;
+    const MAX_UPLOAD_PER_SUBMIT: u64 = 16 * 1024 * 1024;
 
     pub fn new(descriptors: &Descriptors) -> Self {
         Self {
@@ -1588,7 +1598,28 @@ impl ActiveFrame {
                 .create_command_encoder(&Default::default()),
             staging_belt: wgpu::util::StagingBelt::new(descriptors.device.clone(), 65536),
             draws_since_flush: 0,
+            epoch: Self::next_epoch(),
+            uploaded_since_submit: 0,
         }
+    }
+
+    fn next_epoch() -> u64 {
+        SUBMISSION_EPOCH.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn begin_submission(&mut self) {
+        self.draws_since_flush = 0;
+        self.uploaded_since_submit = 0;
+        self.epoch = Self::next_epoch();
+    }
+
+    fn may_use(&self, texture: &Texture) -> bool {
+        texture.last_use.get() >= self.epoch
+    }
+
+    fn can_defer_upload(&mut self, bytes: u64) -> bool {
+        self.uploaded_since_submit += bytes;
+        self.uploaded_since_submit <= Self::MAX_UPLOAD_PER_SUBMIT
     }
 
     pub fn submit_for_target<T: RenderTarget>(
@@ -1597,7 +1628,7 @@ impl ActiveFrame {
         target: &T,
         frame: T::Frame,
     ) -> SubmissionIndex {
-        self.draws_since_flush = 0;
+        self.begin_submission();
         self.staging_belt.finish();
         let draw_encoder = std::mem::replace(
             &mut self.command_encoder,
@@ -1616,7 +1647,7 @@ impl ActiveFrame {
     }
 
     pub fn submit_direct(&mut self, descriptors: &Descriptors) -> SubmissionIndex {
-        self.draws_since_flush = 0;
+        self.begin_submission();
         self.staging_belt.finish();
         let draw_encoder = std::mem::replace(
             &mut self.command_encoder,
