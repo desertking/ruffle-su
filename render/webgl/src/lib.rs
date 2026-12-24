@@ -1205,11 +1205,9 @@ impl RenderBackend for WebGlRenderBackend {
 
     fn compile_pixelbender_shader(
         &mut self,
-        _shader: ruffle_render::pixel_bender::PixelBenderShader,
+        shader: ruffle_render::pixel_bender::PixelBenderShader,
     ) -> Result<ruffle_render::pixel_bender::PixelBenderShaderHandle, BitmapError> {
-        Err(BitmapError::Unimplemented(
-            "compile_pixelbender_shader".into(),
-        ))
+        Ok(ruffle_render::pixel_bender::PixelBenderShaderHandle::parsed_only(shader))
     }
 
     fn resolve_sync_handle(

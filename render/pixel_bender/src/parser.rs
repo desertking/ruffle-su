@@ -28,6 +28,21 @@ pub trait PixelBenderShaderImpl: Any + Debug {
     fn parsed_shader(&self) -> &PixelBenderShader;
 }
 
+#[derive(Debug)]
+struct ParsedOnlyShader(PixelBenderShader);
+
+impl PixelBenderShaderImpl for ParsedOnlyShader {
+    fn parsed_shader(&self) -> &PixelBenderShader {
+        &self.0
+    }
+}
+
+impl PixelBenderShaderHandle {
+    pub fn parsed_only(shader: PixelBenderShader) -> Self {
+        Self(Arc::new(ParsedOnlyShader(shader)))
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum PixelBenderParsingError {
     #[error("Invalid conditional register kind")]
