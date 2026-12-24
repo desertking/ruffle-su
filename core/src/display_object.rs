@@ -1145,7 +1145,15 @@ pub fn render_base<'gc>(
             } else {
                 RenderBlendMode::Builtin(blend_mode.try_into().unwrap())
             };
-            context.commands.blend(sub_commands, render_blend_mode);
+            if matches!(
+                render_blend_mode,
+                RenderBlendMode::Builtin(swf::BlendMode::Layer)
+            ) && !sub_commands.contains_blend()
+            {
+                context.commands.append(sub_commands);
+            } else {
+                context.commands.blend(sub_commands, render_blend_mode);
+            }
         }
     }
 
