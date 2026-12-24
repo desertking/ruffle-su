@@ -701,10 +701,9 @@ fn is_transparent_content(commands: &[Command]) -> bool {
         Command::RenderAlphaMask {
             maskee_commands, ..
         } => is_transparent_content(&maskee_commands.commands),
-        Command::PushMask
-        | Command::ActivateMask
-        | Command::DeactivateMask
-        | Command::PopMask => true,
+        Command::PushMask | Command::ActivateMask | Command::DeactivateMask | Command::PopMask => {
+            true
+        }
         Command::Blend(inner, RenderBlendMode::Builtin(_)) => {
             is_transparent_content(&inner.commands)
         }
