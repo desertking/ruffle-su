@@ -325,11 +325,18 @@ pub fn start<'gc>(
         }
     }
 
-    let output = activation
-        .context
-        .renderer
-        .run_pixelbender_shader(shader_handle, &arguments, &pixel_bender_target)
-        .expect("Failed to run shader");
+    let output = match activation.context.renderer.run_pixelbender_shader(
+        shader_handle,
+        &arguments,
+        &pixel_bender_target,
+    ) {
+        Ok(output) => output,
+        Err(ruffle_render::error::Error::Unimplemented(name)) => {
+            tracing::warn!("Renderer does not support {name}");
+            return Ok(Value::Undefined);
+        }
+        Err(e) => panic!("Failed to run shader: {e:?}"),
+    };
 
     match output {
         PixelBenderOutput::Bitmap(sync_handle) => {
