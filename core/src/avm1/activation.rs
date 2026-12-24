@@ -2259,8 +2259,7 @@ impl<'a, 'gc> Activation<'a, 'gc> {
         // Parameter must be a display object (not a string path).
         let param = self.context.avm1.pop().coerce_to_object_or_bare(self)?;
         let result = if let Some(display_object) = param.as_display_object() {
-            let path = display_object.path();
-            AvmString::new(self.gc(), path).into()
+            display_object.avm1_path(self.gc()).full_path().into()
         } else {
             Value::Undefined
         };

@@ -19,6 +19,10 @@ pub struct MovieClipPath<'gc> {
     /// The unparsed, original path
     /// This wastes some memory, but saves having to re-build it when coercing to a string
     full_path: AvmString<'gc>,
+
+    parent: Option<Gc<'gc, MovieClipPath<'gc>>>,
+    name: Option<AvmString<'gc>>,
+    depth: i32,
 }
 
 impl<'gc> MovieClipPath<'gc> {
@@ -43,7 +47,52 @@ impl<'gc> MovieClipPath<'gc> {
             // Get the rest of the path
             path_segments: parts.map(|s| AvmString::new(mc, s)).collect(),
             full_path: AvmString::new(mc, path),
+            parent: None,
+            name: None,
+            depth: 0,
         }
+    }
+
+    pub fn for_child(
+        mc: &Mutation<'gc>,
+        parent: Option<Gc<'gc, MovieClipPath<'gc>>>,
+        name: Option<AvmString<'gc>>,
+        depth: i32,
+    ) -> Self {
+        let path = if let Some(parent) = parent {
+            let mut path = WString::from(parent.full_path.as_wstr());
+            path.push_byte(b'.');
+            if let Some(name) = name {
+                path.push_str(&name);
+            }
+            path
+        } else {
+            WString::from_utf8_owned(format!("_level{depth}"))
+        };
+
+        Self {
+            parent,
+            name,
+            depth,
+            ..Self::new_from_path(mc, path)
+        }
+    }
+
+    pub fn is_current(
+        &self,
+        parent: Option<Gc<'gc, MovieClipPath<'gc>>>,
+        name: Option<AvmString<'gc>>,
+        depth: i32,
+    ) -> bool {
+        match (self.parent, parent) {
+            (Some(a), Some(b)) => Gc::ptr_eq(a, b) && self.name == name,
+            (None, None) => self.depth == depth,
+            _ => false,
+        }
+    }
+
+    pub fn full_path(&self) -> AvmString<'gc> {
+        self.full_path
     }
 }
 
@@ -58,7 +107,7 @@ pub struct MovieClipReference<'gc>(Gc<'gc, MovieClipReferenceData<'gc>>);
 #[collect(no_drop)]
 struct MovieClipReferenceData<'gc> {
     /// The path to the target clip
-    path: MovieClipPath<'gc>,
+    path: Gc<'gc, MovieClipPath<'gc>>,
 
     /// A weak reference to the target stage object that `path` points to
     /// This is used for fast-path resolving when possible, as well as for re-generating `path` (in the case the target object is renamed)
@@ -83,17 +132,23 @@ impl<'gc> MovieClipReference<'gc> {
         ) && (activation.swf_version() > 5
             || display_object.as_movie_clip().is_some())
         {
-            (display_object.path(), display_object.object1()?)
+            (
+                display_object.avm1_path(activation.gc()),
+                display_object.object1()?,
+            )
         } else if activation.swf_version() <= 5 {
             let display_object = Self::process_swf5_references(activation, display_object)?;
 
-            (display_object.path(), display_object.object1()?)
+            (
+                display_object.avm1_path(activation.gc()),
+                display_object.object1()?,
+            )
         } else {
             return None;
         };
 
         let mc_ref = MovieClipReferenceData {
-            path: MovieClipPath::new_from_path(activation.gc(), path),
+            path,
             cached_object: Some(cached.as_weak()).into(),
         };
         Some(Self(Gc::new(activation.gc(), mc_ref)))
@@ -101,7 +156,7 @@ impl<'gc> MovieClipReference<'gc> {
 
     pub fn from_path(gc: &'gc Mutation<'gc>, path: &WStr) -> Self {
         let mc_ref = MovieClipReferenceData {
-            path: MovieClipPath::new_from_path(gc, path.to_owned()),
+            path: Gc::new(gc, MovieClipPath::new_from_path(gc, path.to_owned())),
             cached_object: None.into(),
         };
         Self(Gc::new(gc, mc_ref))
@@ -203,9 +258,9 @@ impl<'gc> MovieClipReference<'gc> {
         match self.resolve_reference(activation) {
             // Couldn't find the reference
             None => istr!(""),
-            // Found the reference, cached, we can't re-use `self.path` sadly, it would be quicker if we could
-            // But if the clip has been re-named, since being created then `mc.path() != path`
-            Some((true, _, dobj)) => AvmString::new(activation.gc(), dobj.path()),
+            // Found the reference, cached, we can't re-use `self.path`:
+            // if the clip has been re-named, since being created then `mc.path() != path`
+            Some((true, _, dobj)) => dobj.avm1_path(activation.gc()).full_path(),
             // Found the reference, un-cached, so our cached path must be correct
             Some((false, _, _)) => self.0.path.full_path,
         }

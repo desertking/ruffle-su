@@ -1,3 +1,4 @@
+use crate::avm1::object_reference::MovieClipPath;
 use crate::avm1::{
     ActivationIdentifier as Avm1ActivationIdentifier, Object as Avm1Object, Value as Avm1Value,
 };
@@ -256,6 +257,12 @@ pub enum RenderMask<'gc> {
     Alpha(DisplayObject<'gc>),
 }
 
+static PATH_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+fn bump_path_epoch() {
+    PATH_EPOCH.fetch_add(1, AtomicOrdering::Relaxed);
+}
+
 static TRANSFORM_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 fn bump_transform_epoch() {
@@ -293,6 +300,8 @@ pub struct DisplayObjectBase<'gc> {
     depth: Cell<Depth>,
     ratio: Cell<u16>,
     name: Lock<Option<AvmString<'gc>>>,
+    avm1_path: Lock<Option<Gc<'gc, MovieClipPath<'gc>>>>,
+    avm1_path_epoch: Cell<u64>,
     clip_depth: Cell<Depth>,
 
     // The transform of this display object.
@@ -378,6 +387,8 @@ impl Default for DisplayObjectBase<'_> {
             depth: Default::default(),
             ratio: Default::default(),
             name: Lock::new(None),
+            avm1_path: Lock::new(None),
+            avm1_path_epoch: Cell::new(0),
             clip_depth: Default::default(),
             matrix: Default::default(),
             global_matrix: Default::default(),
@@ -420,6 +431,7 @@ impl<'gc> DisplayObjectBase<'gc> {
 
     /// Reset all properties that would be adjusted by a movie load.
     fn reset_for_movie_load(&self) {
+        bump_path_epoch();
         self.clear_timeline_idle();
         self.invalidate_bounds();
         let flags_to_keep = self.flags.get() & DisplayObjectFlags::LOCK_ROOT;
@@ -452,6 +464,9 @@ impl<'gc> DisplayObjectBase<'gc> {
 
     fn set_depth(&self, depth: Depth) {
         self.depth.set(depth);
+        if self.parent.get().is_none() {
+            bump_path_epoch();
+        }
     }
 
     fn place_frame(&self) -> u16 {
@@ -702,6 +717,7 @@ impl<'gc> DisplayObjectBase<'gc> {
 
     fn set_name(this: &Write<Self>, name: AvmString<'gc>) {
         unlock!(this, Self, name).set(Some(name));
+        bump_path_epoch();
     }
 
     fn filters(&self) -> Ref<'_, [Filter]> {
@@ -751,6 +767,7 @@ impl<'gc> DisplayObjectBase<'gc> {
         this.invalidate_parent_bounds();
         unlock!(this, Self, parent).set(parent);
         bump_transform_epoch();
+        bump_path_epoch();
         this.mark_frame_work_pending();
         this.invalidate_parent_bounds();
     }
@@ -2133,6 +2150,30 @@ pub trait TDisplayObject<'gc>:
         } else {
             WString::from_utf8_owned(format!("_level{}", self.depth()))
         }
+    }
+
+    #[no_dynamic]
+    fn avm1_path(self, mc: &Mutation<'gc>) -> Gc<'gc, MovieClipPath<'gc>> {
+        let epoch = PATH_EPOCH.load(AtomicOrdering::Relaxed);
+        let cached = self.base().avm1_path.get();
+        if let Some(cached) = cached
+            && self.base().avm1_path_epoch.get() == epoch
+        {
+            return cached;
+        }
+
+        let parent = self.avm1_parent().map(|parent| parent.avm1_path(mc));
+        let name = self.name();
+        let depth = self.depth();
+        let path = cached
+            .filter(|cached| cached.is_current(parent, name, depth))
+            .unwrap_or_else(|| {
+                let path = Gc::new(mc, MovieClipPath::for_child(mc, parent, name, depth));
+                unlock!(Gc::write(mc, self.base()), DisplayObjectBase, avm1_path).set(Some(path));
+                path
+            });
+        self.base().avm1_path_epoch.set(epoch);
+        path
     }
 
     /// Returns the Flash 4 slash-syntax path to this display object, e.g. `/foo/clip`.
