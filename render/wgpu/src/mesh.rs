@@ -166,6 +166,7 @@ impl PendingDrawType {
     ) -> Option<Self> {
         let handle = source.bitmap_handle(bitmap.bitmap_id, backend)?;
         let texture = as_texture(&handle);
+        texture.last_use.set(u64::MAX);
         let binds = texture.bind_group(
             bitmap.is_repeating,
             bitmap.is_smoothed,

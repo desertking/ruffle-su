@@ -17,6 +17,7 @@ use ruffle_render::tessellator::{Gradient as TessGradient, Vertex as TessVertex}
 use std::any::Any;
 use std::cell::{Cell, OnceCell};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use swf::GradientSpread;
 pub use wgpu;
 pub use wgpu_profiler;
@@ -48,7 +49,16 @@ mod surface;
 
 impl BitmapHandleImpl for Texture {}
 
+static SUBMISSION_EPOCH: AtomicU64 = AtomicU64::new(0);
+
 pub fn as_texture(handle: &BitmapHandle) -> &Texture {
+    let texture = as_unused_texture(handle);
+    let epoch = SUBMISSION_EPOCH.load(Ordering::Relaxed);
+    texture.last_use.set(texture.last_use.get().max(epoch));
+    texture
+}
+
+pub(crate) fn as_unused_texture(handle: &BitmapHandle) -> &Texture {
     <dyn Any>::downcast_ref(&*handle.0).unwrap()
 }
 
@@ -264,6 +274,7 @@ pub struct Texture {
     clamped_linear: OnceCell<BitmapBinds>,
     clamped_nearest: OnceCell<BitmapBinds>,
     copy_count: Cell<u8>,
+    last_use: Cell<u64>,
 }
 
 impl Texture {
