@@ -294,7 +294,10 @@ impl<'gc> TDisplayObject<'gc> for TextLine<'gc> {
     }
 
     fn self_bounds(self, mode: BoundsMode) -> Rectangle<Twips> {
-        self.0.fallback.self_bounds(mode)
+        let mut bounds = self.0.fallback.self_bounds(mode);
+        let text_width = self.0.fallback.fte_line_width();
+        bounds.x_max = bounds.x_max.min(bounds.x_min + text_width);
+        bounds
     }
 
     fn hit_test_shape(
