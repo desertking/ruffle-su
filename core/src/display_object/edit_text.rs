@@ -999,6 +999,11 @@ impl<'gc> EditText<'gc> {
         (text_size.width(), text_size.height())
     }
 
+    pub fn fte_line_width(self) -> Twips {
+        let text_size = self.0.layout.borrow().text_size();
+        (self.layout_to_local_matrix() * text_size).width()
+    }
+
     /// How far the text can be scrolled right, in pixels.
     pub fn maxhscroll(self) -> f64 {
         // word-wrapped text can't be scrolled
