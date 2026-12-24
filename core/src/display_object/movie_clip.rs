@@ -54,6 +54,7 @@ use smallvec::SmallVec;
 use std::cell::{Cell, OnceCell, Ref, RefCell, RefMut};
 use std::cmp::max;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use swf::extensions::ReadSwfExt;
 use swf::{
     CharacterId, ClipEventFlag, DefineBitsLossless, FontInfoFlag, FrameLabelData, Point, Rectangle,
@@ -222,6 +223,8 @@ pub struct MovieClipData<'gc> {
     /// trigger on this clip rather than any input-eligible children.
     button_mode: Cell<bool>,
 
+    hit_test_memo: Cell<(u64, u8, bool)>,
+
     avm2_enabled: Cell<bool>,
 
     /// Show a hand cursor when the clip is in button mode.
@@ -259,6 +262,7 @@ impl<'gc> MovieClipData<'gc> {
             avm2_enabled: Cell::new(true),
             avm2_use_hand_cursor: Cell::new(true),
             button_mode: Cell::new(false),
+            hit_test_memo: Cell::new((0, 0, false)),
             last_queued_script_frame: Cell::new(None),
             queued_script_frame: Cell::new(0),
             has_pending_script: Cell::new(false),
@@ -2300,10 +2304,79 @@ impl<'gc> MovieClip<'gc> {
             ActivationIdentifier::root("[AVM1 hitArea]"),
             self.avm1_root(),
         );
-        let value = object.get(istr!("hitArea"), &mut activation).ok()?;
+        let pick = CURRENT_PICK.replace(0);
+        let value = object.get(istr!("hitArea"), &mut activation);
+        if pick != 0 {
+            CURRENT_PICK.set(NEXT_PICK.fetch_add(1, AtomicOrdering::Relaxed));
+        }
+        let value = value.ok()?;
         value
             .as_object_resolving_clip(&mut activation)
             .and_then(|o| o.as_display_object())
+    }
+
+    fn hit_test_shape_uncached(
+        self,
+        context: &mut UpdateContext<'gc>,
+        point: Point<Twips>,
+        options: HitTestOptions,
+    ) -> bool {
+        if options.contains(HitTestOptions::SKIP_INVISIBLE)
+            && !self.visible()
+            && self.maskee().is_none()
+        {
+            return false;
+        }
+
+        if options.contains(HitTestOptions::SKIP_MASK) && self.maskee().is_some() {
+            return false;
+        }
+
+        let needs_bounds = self.scroll_rect().is_some() || self.masker().is_some();
+        if !needs_bounds || self.hit_test_world_bounds().contains(point) {
+            let Some(local_matrix) = self.hit_test_global_to_local_matrix() else {
+                return false;
+            };
+            if let Some(masker) = self.masker()
+                && !masker.hit_test_shape(context, point, HitTestOptions::SKIP_INVISIBLE)
+            {
+                return false;
+            }
+
+            if !options.contains(HitTestOptions::SKIP_CHILDREN) {
+                let mut clip_depth = 0;
+
+                for child in self.iter_render_list() {
+                    if child.clip_depth() > 0 {
+                        if child.hit_test_shape(
+                            context,
+                            point,
+                            HitTestOptions::SKIP_MASK | HitTestOptions::SKIP_INVISIBLE,
+                        ) {
+                            clip_depth = 0;
+                        } else {
+                            clip_depth = child.clip_depth();
+                        }
+                    } else if child.depth() >= clip_depth
+                        && child.hit_test_shape(context, point, options)
+                    {
+                        return true;
+                    }
+                }
+            }
+
+            let point = local_matrix * point;
+            if let Some(drawing) = self.drawing()
+                && drawing
+                    .self_bounds(BoundsMode::Engine.includes_strokes())
+                    .contains(point)
+                && drawing.hit_test(point, &local_matrix)
+            {
+                return true;
+            }
+        }
+
+        false
     }
 
     pub fn tag_stream_len(self) -> usize {
@@ -2698,58 +2771,18 @@ impl<'gc> TDisplayObject<'gc> for MovieClip<'gc> {
         point: Point<Twips>,
         options: HitTestOptions,
     ) -> bool {
-        if options.contains(HitTestOptions::SKIP_INVISIBLE)
-            && !self.visible()
-            && self.maskee().is_none()
-        {
-            return false;
-        }
-
-        if options.contains(HitTestOptions::SKIP_MASK) && self.maskee().is_some() {
-            return false;
-        }
-
-        if self.world_bounds(BoundsMode::Engine).contains(point) {
-            let Some(local_matrix) = self.global_to_local_matrix() else {
-                return false;
-            };
-            if let Some(masker) = self.masker()
-                && !masker.hit_test_shape(context, point, HitTestOptions::SKIP_INVISIBLE)
-            {
-                return false;
-            }
-
-            if !options.contains(HitTestOptions::SKIP_CHILDREN) {
-                let mut clip_depth = 0;
-
-                for child in self.iter_render_list() {
-                    if child.clip_depth() > 0 {
-                        if child.hit_test_shape(
-                            context,
-                            point,
-                            HitTestOptions::SKIP_MASK | HitTestOptions::SKIP_INVISIBLE,
-                        ) {
-                            clip_depth = 0;
-                        } else {
-                            clip_depth = child.clip_depth();
-                        }
-                    } else if child.depth() >= clip_depth
-                        && child.hit_test_shape(context, point, options)
-                    {
-                        return true;
-                    }
-                }
-            }
-
-            let point = local_matrix * point;
-            if let Some(drawing) = self.drawing()
-                && drawing.hit_test(point, &local_matrix)
-            {
-                return true;
+        let pick = CURRENT_PICK.get();
+        if pick != 0 {
+            let (memo_pick, memo_options, hit) = self.0.hit_test_memo.get();
+            if memo_pick == pick && memo_options == options.bits() {
+                return hit;
             }
         }
-
-        false
+        let hit = self.hit_test_shape_uncached(context, point, options);
+        if pick != 0 && CURRENT_PICK.get() == pick {
+            self.0.hit_test_memo.set((pick, options.bits(), hit));
+        }
+        hit
     }
 
     fn as_drawing(&self) -> Option<RefMut<'_, Drawing>> {
@@ -5072,4 +5105,18 @@ impl ClipEventHandler {
             action_data: SwfSlice::from(movie).to_subslice(swf_action.action_data),
         }
     }
+}
+
+static NEXT_PICK: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static CURRENT_PICK: Cell<u64> = const { Cell::new(0) };
+}
+
+pub(crate) fn with_hit_test_memo<R>(f: impl FnOnce() -> R) -> R {
+    let previous = CURRENT_PICK.replace(NEXT_PICK.fetch_add(1, AtomicOrdering::Relaxed));
+    let guard = scopeguard::guard(previous, |previous| CURRENT_PICK.set(previous));
+    let result = f();
+    drop(guard);
+    result
 }

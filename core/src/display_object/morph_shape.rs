@@ -146,10 +146,10 @@ impl<'gc> TDisplayObject<'gc> for MorphShape<'gc> {
         options: HitTestOptions,
     ) -> bool {
         if (!options.contains(HitTestOptions::SKIP_INVISIBLE) || self.visible())
-            && self.world_bounds(BoundsMode::Engine).contains(point)
+            && self.hit_test_world_bounds().contains(point)
         {
             if let Some(frame) = self.0.shared.get().frames.borrow().get(&self.ratio()) {
-                let Some(local_matrix) = self.global_to_local_matrix() else {
+                let Some(local_matrix) = self.hit_test_global_to_local_matrix() else {
                     return false;
                 };
                 return ruffle_render::shape_utils::shape_hit_test(
