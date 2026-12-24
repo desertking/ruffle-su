@@ -17,7 +17,7 @@ use ruffle_render::matrix::Matrix;
 use ruffle_render::quality::StageQuality;
 use ruffle_render::transform::Transform;
 use std::mem;
-use swf::{BlendMode, Color, ColorTransform, Twips};
+use swf::{BlendMode, Color, ColorTransform, Fixed8, Twips};
 use wgpu::Backend;
 use wgpu_profiler::Scope;
 
@@ -195,6 +195,13 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         }
     }
 
+    fn is_invisible(&self, transform: &Transform) -> bool {
+        matches!(
+            self.mask_state.mode,
+            MaskMode::NoMask | MaskMode::DrawMaskedContent
+        ) && is_transparent(&transform.color_transform)
+    }
+
     fn render_bitmap_with_blend(
         &mut self,
         bitmap: BitmapHandle,
@@ -204,6 +211,9 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         region: PixelRegion,
         blend_mode: TrivialBlend,
     ) {
+        if self.is_invisible(&transform) {
+            return;
+        }
         let texture = as_texture(&bitmap);
 
         pixel_snapping.apply(&mut transform.matrix);
@@ -270,6 +280,9 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
 impl CommandHandler for WgpuCommandHandler<'_, '_> {
     fn blend(&mut self, mut commands: CommandList, blend_mode: RenderBlendMode) {
         if let RenderBlendMode::Builtin(mode) = blend_mode {
+            if mode != BlendMode::Alpha && is_transparent_content(&commands.commands) {
+                return;
+            }
             if matches!(mode, BlendMode::Normal | BlendMode::Layer)
                 && is_plain_layer_content(&commands.commands)
             {
@@ -457,6 +470,9 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
     }
 
     fn render_shape(&mut self, shape: ShapeHandle, transform: Transform) {
+        if self.is_invisible(&transform) {
+            return;
+        }
         let mesh = as_mesh(&shape);
         let mut instance = None;
         for draw in &mesh.draws {
@@ -668,6 +684,32 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             },
         );
     }
+}
+
+fn is_transparent(color_transform: &ColorTransform) -> bool {
+    color_transform.a_multiply <= Fixed8::ZERO && color_transform.a_add <= 0
+}
+
+fn is_transparent_content(commands: &[Command]) -> bool {
+    commands.iter().all(|command| match command {
+        Command::RenderBitmap { transform, .. } | Command::RenderShape { transform, .. } => {
+            is_transparent(&transform.color_transform)
+        }
+        Command::DrawRect { color, .. }
+        | Command::DrawLine { color, .. }
+        | Command::DrawLineRect { color, .. } => color.a == 0,
+        Command::RenderAlphaMask {
+            maskee_commands, ..
+        } => is_transparent_content(&maskee_commands.commands),
+        Command::PushMask
+        | Command::ActivateMask
+        | Command::DeactivateMask
+        | Command::PopMask => true,
+        Command::Blend(inner, RenderBlendMode::Builtin(_)) => {
+            is_transparent_content(&inner.commands)
+        }
+        Command::Blend(_, RenderBlendMode::Shader(_)) | Command::RenderStage3D { .. } => false,
+    })
 }
 
 fn is_plain_layer_content(commands: &[Command]) -> bool {
