@@ -1097,6 +1097,15 @@ pub fn copy_pixels<'gc>(
     let blend = (source_transparency && !transparency) || merge_alpha;
     if target.gpu_dirty_region().is_some()
         && !target.ptr_eq(source_bitmap)
+        && source_bitmap.is_cpu_dirty()
+        && dest_region == PixelRegion::for_whole_size(target.width(), target.height())
+        && (!blend || is_opaque(context, source_bitmap, source_region))
+    {
+        target.overwrite_cpu_pixels_from_gpu(context.gc());
+    }
+
+    if target.gpu_dirty_region().is_some()
+        && !target.ptr_eq(source_bitmap)
         && (blend || !source_transparency)
     {
         let offset = Matrix::translate(
@@ -1146,6 +1155,19 @@ pub fn copy_pixels<'gc>(
         dest_region,
         blend,
     );
+}
+
+fn is_opaque<'gc>(
+    context: &mut UpdateContext<'gc>,
+    bitmap: BitmapData<'gc>,
+    region: PixelRegion,
+) -> bool {
+    if !bitmap.transparency() {
+        return true;
+    }
+    let read = bitmap.read_area(region, context.renderer);
+    (region.y_min..region.y_max)
+        .all(|y| (region.x_min..region.x_max).all(|x| read.get_pixel32_raw(x, y).alpha() == 255))
 }
 
 fn copy_on_gpu<'gc>(
