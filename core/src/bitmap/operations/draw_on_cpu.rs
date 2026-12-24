@@ -5,12 +5,58 @@ use ruffle_render::matrix::Matrix;
 use swf::{ColorTransform, Rectangle, Twips};
 
 const MAX_PIXELS: u64 = 1 << 17;
+const MAX_PIXELS_TRANSLATED: u64 = 1 << 20;
 const MAX_READBACK_SOURCE_PIXELS: u64 = 1 << 15;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CpuBlend {
     Normal,
     Add,
+    Multiply,
+    Screen,
+}
+
+impl CpuBlend {
+    #[inline(always)]
+    fn apply(self, under: Color, color: Color) -> Color {
+        match self {
+            CpuBlend::Normal => under.blend_over(&color),
+            CpuBlend::Add => {
+                let inv_sa = 256 - color.alpha() as u16;
+                Color::rgba(
+                    under.red().saturating_add(color.red()),
+                    under.green().saturating_add(color.green()),
+                    under.blue().saturating_add(color.blue()),
+                    color.alpha() + ((under.alpha() as u16 * inv_sa) >> 8) as u8,
+                )
+            }
+            CpuBlend::Multiply => {
+                let (sa, da) = (color.alpha() as u32, under.alpha() as u32);
+                let multiply = |s: u8, d: u8| {
+                    let (s, d) = (s as u32, d as u32);
+                    div_255(s * (255 - da) + d * (255 - sa) + s * d)
+                };
+                Color::rgba(
+                    multiply(color.red(), under.red()),
+                    multiply(color.green(), under.green()),
+                    multiply(color.blue(), under.blue()),
+                    div_255(sa * 255 + da * (255 - sa)),
+                )
+            }
+            CpuBlend::Screen => {
+                let screen = |s: u8, d: u8| {
+                    let (s, d) = (s as u32, d as u32);
+                    div_255(s * 255 + d * (255 - s))
+                };
+                Color::rgba(
+                    screen(color.red(), under.red()),
+                    screen(color.green(), under.green()),
+                    screen(color.blue(), under.blue()),
+                    screen(color.alpha(), under.alpha()),
+                )
+            }
+        }
+    }
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -80,7 +126,17 @@ pub fn draw_transformed_on_cpu<'gc>(
         return true;
     }
     let region = PixelRegion::for_region(x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32);
-    if region.width() as u64 * region.height() as u64 > MAX_PIXELS {
+    let has_color_transform = *color_transform != ColorTransform::default();
+    let translated = (a, b, c, d) == (1.0, 0.0, 0.0, 1.0)
+        && tx.fract() == 0.0
+        && ty.fract() == 0.0
+        && !has_color_transform;
+    let max_pixels = if translated {
+        MAX_PIXELS_TRANSLATED
+    } else {
+        MAX_PIXELS
+    };
+    if region.width() as u64 * region.height() as u64 > max_pixels {
         return false;
     }
 
@@ -92,11 +148,30 @@ pub fn draw_transformed_on_cpu<'gc>(
         return false;
     }
 
-    let has_color_transform = *color_transform != ColorTransform::default();
     let source_transparent = source.transparency();
     let mut dest = target.sync(context.renderer).borrow_mut(context.gc());
     let source = source.read_area(whole_source, context.renderer);
     let opaque = !dest.transparency();
+
+    if translated {
+        let offset = (tx as i64, ty as i64);
+        match blend {
+            CpuBlend::Normal => blend_rows(&mut dest, &source, region, offset, |under, color| {
+                CpuBlend::Normal.apply(under, color)
+            }),
+            CpuBlend::Add => blend_rows(&mut dest, &source, region, offset, |under, color| {
+                CpuBlend::Add.apply(under, color)
+            }),
+            CpuBlend::Multiply => blend_rows(&mut dest, &source, region, offset, |under, color| {
+                CpuBlend::Multiply.apply(under, color)
+            }),
+            CpuBlend::Screen => blend_rows(&mut dest, &source, region, offset, |under, color| {
+                CpuBlend::Screen.apply(under, color)
+            }),
+        }
+        dest.set_cpu_dirty(context.gc(), region);
+        return true;
+    }
 
     let ia = d / det;
     let ic = -c / det;
@@ -126,18 +201,7 @@ pub fn draw_transformed_on_cpu<'gc>(
                         .to_premultiplied_alpha(true);
             }
             let under = dest.get_pixel32_raw(x, y);
-            let mut out = match blend {
-                CpuBlend::Normal => under.blend_over(&color),
-                CpuBlend::Add => {
-                    let inv_sa = 256 - color.alpha() as u16;
-                    Color::rgba(
-                        under.red().saturating_add(color.red()),
-                        under.green().saturating_add(color.green()),
-                        under.blue().saturating_add(color.blue()),
-                        color.alpha() + ((under.alpha() as u16 * inv_sa) >> 8) as u8,
-                    )
-                }
-            };
+            let mut out = blend.apply(under, color);
             if opaque {
                 out = out.with_alpha(255);
             }
@@ -147,6 +211,37 @@ pub fn draw_transformed_on_cpu<'gc>(
 
     dest.set_cpu_dirty(context.gc(), region);
     true
+}
+
+fn blend_rows(
+    dest: &mut BitmapRawData<'_>,
+    source: &BitmapRawData<'_>,
+    region: PixelRegion,
+    (tx, ty): (i64, i64),
+    apply: impl Fn(Color, Color) -> Color,
+) {
+    let opaque_mask = |transparent: bool| if transparent { 0 } else { 255 };
+    let source_alpha = opaque_mask(source.transparency());
+    let dest_alpha = opaque_mask(dest.transparency());
+    let width = region.width() as usize;
+    let (source_width, dest_width) = (source.width() as usize, dest.width() as usize);
+    let source_x = (region.x_min as i64 - tx) as usize;
+    for y in region.y_min..region.y_max {
+        let source_start = (y as i64 - ty) as usize * source_width + source_x;
+        let dest_start = y as usize * dest_width + region.x_min as usize;
+        let source_row = &source.raw_pixels()[source_start..source_start + width];
+        let dest_row = &mut dest.raw_pixels_mut()[dest_start..dest_start + width];
+        for (dest, source) in dest_row.iter_mut().zip(source_row) {
+            let color = source.with_alpha(source.alpha() | source_alpha);
+            let out = apply(*dest, color);
+            *dest = out.with_alpha(out.alpha() | dest_alpha);
+        }
+    }
+}
+
+#[inline(always)]
+fn div_255(value: u32) -> u8 {
+    ((value + 127) / 255).min(255) as u8
 }
 
 fn inside(t: f64, max: f64, dx: f64, dy: f64) -> bool {

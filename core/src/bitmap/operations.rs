@@ -1996,6 +1996,8 @@ pub fn draw<'gc>(
         let cpu_blend = match blend_mode {
             BlendMode::Normal | BlendMode::Layer => Some(draw_on_cpu::CpuBlend::Normal),
             BlendMode::Add => Some(draw_on_cpu::CpuBlend::Add),
+            BlendMode::Multiply => Some(draw_on_cpu::CpuBlend::Multiply),
+            BlendMode::Screen => Some(draw_on_cpu::CpuBlend::Screen),
             _ => None,
         };
         if let Some(cpu_blend) = cpu_blend
