@@ -359,6 +359,10 @@ impl<'gc> BitmapData<'gc> {
         self.0.gpu_dirty_region()
     }
 
+    pub fn is_cpu_dirty(&self) -> bool {
+        self.0.is_cpu_dirty()
+    }
+
     #[cfg(feature = "egui")]
     pub fn debug_sync_status(&self) -> std::borrow::Cow<'static, str> {
         self.0.debug_sync_status()
@@ -700,6 +704,10 @@ mod wrapper {
             } else {
                 None
             }
+        }
+
+        pub fn is_cpu_dirty(&self) -> bool {
+            matches!(self.0.borrow().dirty_state, DirtyState::CpuModified(_))
         }
 
         pub fn can_read(&self, read_area: PixelRegion) -> bool {
