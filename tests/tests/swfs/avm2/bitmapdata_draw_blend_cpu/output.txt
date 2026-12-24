@@ -1,0 +1,760 @@
+multiply_identity 1,1
+128
+32
+64
+96
+multiply_identity 8,9
+128
+32
+64
+96
+multiply_identity 12,20
+128
+32
+64
+96
+multiply_identity 20,12
+128
+32
+64
+96
+multiply_identity 24,24
+224
+66
+77
+51
+multiply_identity 30,33
+128
+32
+64
+96
+multiply_identity 38,10
+128
+32
+64
+96
+multiply_identity 40,40
+128
+32
+64
+96
+multiply_clipped 1,1
+212
+42
+76
+54
+multiply_clipped 8,9
+128
+32
+64
+96
+multiply_clipped 12,20
+128
+32
+64
+96
+multiply_clipped 20,12
+128
+32
+64
+96
+multiply_clipped 24,24
+128
+32
+64
+96
+multiply_clipped 30,33
+128
+32
+64
+96
+multiply_clipped 38,10
+128
+32
+64
+96
+multiply_clipped 40,40
+128
+32
+64
+96
+multiply_opaque_identity 1,1
+255
+32
+64
+96
+multiply_opaque_identity 8,9
+255
+32
+64
+96
+multiply_opaque_identity 12,20
+255
+32
+64
+96
+multiply_opaque_identity 20,12
+255
+32
+64
+96
+multiply_opaque_identity 24,24
+255
+24
+32
+24
+multiply_opaque_identity 30,33
+255
+24
+32
+24
+multiply_opaque_identity 38,10
+255
+32
+64
+96
+multiply_opaque_identity 40,40
+255
+32
+64
+96
+multiply_scaled 1,1
+128
+32
+64
+96
+multiply_scaled 8,9
+199
+20
+31
+58
+multiply_scaled 12,20
+205
+30
+61
+57
+multiply_scaled 20,12
+218
+54
+35
+53
+multiply_scaled 24,24
+224
+67
+74
+51
+multiply_scaled 30,33
+234
+88
+109
+48
+multiply_scaled 38,10
+247
+119
+23
+45
+multiply_scaled 40,40
+250
+127
+140
+45
+multiply_rotated 1,1
+128
+32
+64
+96
+multiply_rotated 8,9
+128
+32
+64
+96
+multiply_rotated 12,20
+196
+17
+78
+60
+multiply_rotated 20,12
+200
+23
+38
+57
+multiply_rotated 24,24
+220
+59
+66
+52
+multiply_rotated 30,33
+240
+104
+85
+47
+multiply_rotated 38,10
+128
+32
+64
+96
+multiply_rotated 40,40
+128
+32
+64
+96
+multiply_colortransform 1,1
+128
+32
+64
+96
+multiply_colortransform 8,9
+179
+23
+30
+58
+multiply_colortransform 12,20
+185
+32
+45
+55
+multiply_colortransform 20,12
+197
+57
+30
+49
+multiply_colortransform 24,24
+203
+73
+49
+48
+multiply_colortransform 30,33
+212
+96
+65
+43
+multiply_colortransform 38,10
+128
+32
+64
+96
+multiply_colortransform 40,40
+128
+32
+64
+96
+multiply_opaque_target 1,1
+255
+32
+64
+96
+multiply_opaque_target 8,9
+255
+32
+64
+96
+multiply_opaque_target 12,20
+255
+16
+31
+53
+multiply_opaque_target 20,12
+255
+32
+64
+96
+multiply_opaque_target 24,24
+255
+21
+34
+40
+multiply_opaque_target 30,33
+255
+23
+52
+36
+multiply_opaque_target 38,10
+255
+32
+64
+96
+multiply_opaque_target 40,40
+255
+32
+64
+96
+multiply_opaque_source 1,1
+128
+32
+64
+96
+multiply_opaque_source 8,9
+255
+108
+80
+44
+multiply_opaque_source 12,20
+255
+108
+80
+44
+multiply_opaque_source 20,12
+255
+108
+80
+44
+multiply_opaque_source 24,24
+255
+108
+80
+44
+multiply_opaque_source 30,33
+255
+108
+80
+44
+multiply_opaque_source 38,10
+128
+32
+64
+96
+multiply_opaque_source 40,40
+128
+32
+64
+96
+multiply_empty_target 1,1
+0
+0
+0
+0
+multiply_empty_target 8,9
+136
+17
+17
+64
+multiply_empty_target 12,20
+152
+49
+112
+64
+multiply_empty_target 20,12
+184
+112
+48
+64
+multiply_empty_target 24,24
+200
+144
+144
+64
+multiply_empty_target 30,33
+224
+192
+208
+64
+multiply_empty_target 38,10
+0
+0
+0
+0
+multiply_empty_target 40,40
+0
+0
+0
+0
+screen_identity 1,1
+128
+32
+64
+96
+screen_identity 8,9
+128
+32
+64
+96
+screen_identity 12,20
+128
+32
+64
+96
+screen_identity 20,12
+128
+32
+64
+96
+screen_identity 24,24
+224
+120
+132
+99
+screen_identity 30,33
+128
+32
+64
+96
+screen_identity 38,10
+128
+32
+64
+96
+screen_identity 40,40
+128
+32
+64
+96
+screen_clipped 1,1
+212
+79
+126
+98
+screen_clipped 8,9
+128
+32
+64
+96
+screen_clipped 12,20
+128
+32
+64
+96
+screen_clipped 20,12
+128
+32
+64
+96
+screen_clipped 24,24
+128
+32
+64
+96
+screen_clipped 30,33
+128
+32
+64
+96
+screen_clipped 38,10
+128
+32
+64
+96
+screen_clipped 40,40
+128
+32
+64
+96
+screen_opaque_identity 1,1
+255
+32
+64
+96
+screen_opaque_identity 8,9
+255
+32
+64
+96
+screen_opaque_identity 12,20
+255
+32
+64
+96
+screen_opaque_identity 20,12
+255
+32
+64
+96
+screen_opaque_identity 24,24
+255
+200
+160
+136
+screen_opaque_identity 30,33
+255
+200
+160
+136
+screen_opaque_identity 38,10
+255
+32
+64
+96
+screen_opaque_identity 40,40
+255
+32
+64
+96
+screen_scaled 1,1
+128
+32
+64
+96
+screen_scaled 8,9
+199
+38
+58
+97
+screen_scaled 12,20
+205
+57
+104
+99
+screen_scaled 20,12
+218
+99
+71
+99
+screen_scaled 24,24
+224
+123
+127
+99
+screen_scaled 30,33
+234
+160
+178
+99
+screen_scaled 38,10
+247
+213
+62
+99
+screen_scaled 40,40
+250
+228
+226
+100
+screen_rotated 1,1
+128
+32
+64
+96
+screen_rotated 8,9
+128
+32
+64
+96
+screen_rotated 12,20
+196
+33
+124
+99
+screen_rotated 20,12
+200
+43
+70
+98
+screen_rotated 24,24
+220
+109
+114
+98
+screen_rotated 30,33
+240
+188
+149
+99
+screen_rotated 38,10
+128
+32
+64
+96
+screen_rotated 40,40
+128
+32
+64
+96
+screen_colortransform 1,1
+128
+32
+64
+96
+screen_colortransform 8,9
+179
+37
+50
+90
+screen_colortransform 12,20
+185
+55
+74
+88
+screen_colortransform 20,12
+197
+101
+56
+87
+screen_colortransform 24,24
+203
+127
+87
+87
+screen_colortransform 30,33
+212
+169
+110
+86
+screen_colortransform 38,10
+128
+32
+64
+96
+screen_colortransform 40,40
+128
+32
+64
+96
+screen_opaque_target 1,1
+255
+32
+64
+96
+screen_opaque_target 8,9
+255
+32
+64
+96
+screen_opaque_target 12,20
+255
+55
+78
+119
+screen_opaque_target 20,12
+255
+32
+64
+96
+screen_opaque_target 24,24
+255
+127
+123
+127
+screen_opaque_target 30,33
+255
+155
+188
+129
+screen_opaque_target 38,10
+255
+32
+64
+96
+screen_opaque_target 40,40
+255
+32
+64
+96
+screen_opaque_source 1,1
+128
+32
+64
+96
+screen_opaque_source 8,9
+255
+196
+144
+100
+screen_opaque_source 12,20
+255
+196
+144
+100
+screen_opaque_source 20,12
+255
+196
+144
+100
+screen_opaque_source 24,24
+255
+196
+144
+100
+screen_opaque_source 30,33
+255
+196
+144
+100
+screen_opaque_source 38,10
+128
+32
+64
+96
+screen_opaque_source 40,40
+128
+32
+64
+96
+screen_empty_target 1,1
+0
+0
+0
+0
+screen_empty_target 8,9
+136
+17
+17
+64
+screen_empty_target 12,20
+152
+49
+112
+64
+screen_empty_target 20,12
+184
+112
+48
+64
+screen_empty_target 24,24
+200
+144
+144
+64
+screen_empty_target 30,33
+224
+192
+208
+64
+screen_empty_target 38,10
+0
+0
+0
+0
+screen_empty_target 40,40
+0
+0
+0
+0
+add_identity 1,1
+128
+32
+64
+96
+add_identity 8,9
+128
+32
+64
+96
+add_identity 12,20
+128
+32
+64
+96
+add_identity 20,12
+128
+32
+64
+96
+add_identity 24,24
+224
+127
+145
+109
+add_identity 30,33
+128
+32
+64
+96
+add_identity 38,10
+128
+32
+64
+96
+add_identity 40,40
+128
+32
+64
+96
