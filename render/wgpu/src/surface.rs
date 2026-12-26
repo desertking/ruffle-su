@@ -26,8 +26,17 @@ use target::CommandTarget;
 use tracing::instrument;
 use wgpu_profiler::Scope;
 
-use crate::surface::mask::MaskState;
-use chunk::ChunkBlendMode;
+use crate::surface::mask::{MaskMode, MaskState};
+use crate::surface::target::BlendBuffer;
+use chunk::BlendCommand;
+use ruffle_render::bitmap::PixelRegion;
+
+struct PreparedBlend {
+    bind_group: wgpu::BindGroup,
+    blend_mode: ComplexBlend,
+    region: Option<PixelRegion>,
+    _parent: Option<BlendBuffer>,
+}
 
 #[derive(Debug)]
 pub struct Surface {
@@ -149,6 +158,7 @@ impl Surface {
         for chunk in chunks {
             match chunk {
                 Chunk::Draw {
+                    blends,
                     chunk,
                     needs_stencil,
                     chunk_buffer_builder,
@@ -158,6 +168,14 @@ impl Surface {
                         &descriptors.device,
                         draw_encoder,
                         chunk_buffers,
+                    );
+                    let blends = self.prepare_blends(
+                        descriptors,
+                        texture_pool,
+                        draw_encoder,
+                        &target,
+                        nearest_layer,
+                        &blends,
                     );
                     let mut render_pass = draw_encoder.scoped_render_pass(
                         format!(
@@ -183,6 +201,14 @@ impl Surface {
                     if needs_stencil {
                         mask_state.apply_stencil_reference(&mut render_pass);
                     }
+                    if !blends.is_empty() {
+                        self.draw_blends(
+                            descriptors,
+                            &mut render_pass.scope("complex blends"),
+                            &blends,
+                            needs_stencil.then_some(mask_state.mode),
+                        );
+                    }
                     let mut renderer = CommandRenderer::new(
                         &self.pipelines,
                         chunk_buffers,
@@ -194,13 +220,7 @@ impl Surface {
                         renderer.execute(&mut render_pass.scope(command.name()), command);
                     }
                 }
-                Chunk::Blend {
-                    texture,
-                    blend_mode: ChunkBlendMode::Shader(shader),
-                    needs_stencil,
-                    region: _,
-                } => {
-                    assert!(!needs_stencil, "Shader blend mode not implemented in masks");
+                Chunk::ShaderBlend { texture, shader } => {
                     let parent_blend_buffer =
                         target.update_blend_buffer(descriptors, texture_pool, draw_encoder);
                     run_pixelbender_shader_impl(
@@ -231,130 +251,6 @@ impl Surface {
                     )
                     .expect("Failed to run PixelBender blend mode");
                 }
-                Chunk::Blend {
-                    texture,
-                    blend_mode: ChunkBlendMode::Complex(blend_mode),
-                    needs_stencil,
-                    region,
-                } => {
-                    let parent = match blend_mode {
-                        ComplexBlend::Alpha | ComplexBlend::Erase => {
-                            match nearest_layer {
-                                LayerRef::None => {
-                                    // An Alpha or Erase with no Layer above it should be ignored
-                                    continue;
-                                }
-                                LayerRef::Current => &target,
-                                LayerRef::Parent(layer) => layer,
-                            }
-                        }
-                        _ => &target,
-                    };
-
-                    let region_buffer = region.map(|region| {
-                        parent.copy_region(descriptors, texture_pool, draw_encoder, region)
-                    });
-                    let parent_blend_buffer = match &region_buffer {
-                        Some(buffer) => buffer,
-                        None => parent.update_blend_buffer(descriptors, texture_pool, draw_encoder),
-                    };
-
-                    let blend_bind_group =
-                        descriptors
-                            .device
-                            .create_bind_group(&wgpu::BindGroupDescriptor {
-                                label: create_debug_label!(
-                                    "Complex blend binds {:?} {}",
-                                    blend_mode,
-                                    if needs_stencil {
-                                        "(with stencil)"
-                                    } else {
-                                        "(Stencilless)"
-                                    }
-                                )
-                                .as_deref(),
-                                layout: &descriptors.bind_layouts.blend,
-                                entries: &[
-                                    wgpu::BindGroupEntry {
-                                        binding: 0,
-                                        resource: wgpu::BindingResource::TextureView(
-                                            parent_blend_buffer.view(),
-                                        ),
-                                    },
-                                    wgpu::BindGroupEntry {
-                                        binding: 1,
-                                        resource: wgpu::BindingResource::TextureView(
-                                            texture.view(),
-                                        ),
-                                    },
-                                    wgpu::BindGroupEntry {
-                                        binding: 2,
-                                        resource: wgpu::BindingResource::Sampler(
-                                            descriptors.bitmap_samplers.get_sampler(false, false),
-                                        ),
-                                    },
-                                ],
-                            });
-
-                    let mut render_pass =
-                        draw_encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: create_debug_label!(
-                                "Complex blend {:?} {}",
-                                blend_mode,
-                                if needs_stencil {
-                                    "(with stencil)"
-                                } else {
-                                    "(Stencilless)"
-                                }
-                            )
-                            .as_deref(),
-                            color_attachments: &[target.color_attachments()],
-                            depth_stencil_attachment: if needs_stencil {
-                                target.stencil_attachment(descriptors, texture_pool)
-                            } else {
-                                None
-                            },
-                            ..Default::default()
-                        });
-                    render_pass.set_bind_group(0, target.globals().bind_group(), &[]);
-
-                    if needs_stencil {
-                        mask_state.apply_stencil_reference(&mut render_pass);
-                        render_pass.set_pipeline(
-                            self.pipelines.complex_blends[blend_mode].pipeline_for(mask_state.mode),
-                        );
-                    } else {
-                        render_pass.set_pipeline(
-                            self.pipelines.complex_blends[blend_mode].stencilless_pipeline(),
-                        );
-                    }
-
-                    render_pass.set_bind_group(2, &blend_bind_group, &[]);
-                    if let Some(region) = region {
-                        render_pass.set_viewport(
-                            region.x_min as f32,
-                            region.y_min as f32,
-                            region.width() as f32,
-                            region.height() as f32,
-                            0.0,
-                            1.0,
-                        );
-                    }
-
-                    render_pass.set_vertex_buffer(
-                        0,
-                        descriptors
-                            .quad
-                            .vertex_buffer
-                            .slice(descriptors.quad.vertices_pos.clone()),
-                    );
-                    render_pass.set_index_buffer(
-                        descriptors.quad.index_buffer.slice(..),
-                        wgpu::IndexFormat::Uint32,
-                    );
-
-                    render_pass.draw_indexed(descriptors.quad.indices_quad.clone(), 0, 0..1);
-                }
             }
         }
 
@@ -362,6 +258,106 @@ impl Surface {
         target.ensure_cleared(draw_encoder);
 
         target
+    }
+
+    fn prepare_blends(
+        &self,
+        descriptors: &Descriptors,
+        texture_pool: &mut TexturePool,
+        draw_encoder: &mut wgpu::CommandEncoder,
+        target: &CommandTarget,
+        nearest_layer: LayerRef,
+        blends: &[BlendCommand],
+    ) -> Vec<PreparedBlend> {
+        let mut result = Vec::with_capacity(blends.len());
+        for blend in blends {
+            let parent = match blend.blend_mode {
+                ComplexBlend::Alpha | ComplexBlend::Erase => match nearest_layer {
+                    // An Alpha or Erase with no Layer above it should be ignored
+                    LayerRef::None => continue,
+                    LayerRef::Current => target,
+                    LayerRef::Parent(layer) => layer,
+                },
+                _ => target,
+            };
+
+            let region_buffer = blend
+                .region
+                .map(|region| parent.copy_region(descriptors, texture_pool, draw_encoder, region));
+            let parent_blend_buffer = match &region_buffer {
+                Some(buffer) => buffer,
+                None => parent.update_blend_buffer(descriptors, texture_pool, draw_encoder),
+            };
+
+            let bind_group = descriptors
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: create_debug_label!("Complex blend binds {:?}", blend.blend_mode)
+                        .as_deref(),
+                    layout: &descriptors.bind_layouts.blend,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(
+                                parent_blend_buffer.view(),
+                            ),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(blend.texture.view()),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(
+                                descriptors.bitmap_samplers.get_sampler(false, false),
+                            ),
+                        },
+                    ],
+                });
+            result.push(PreparedBlend {
+                bind_group,
+                blend_mode: blend.blend_mode,
+                region: blend.region,
+                _parent: region_buffer,
+            });
+        }
+        result
+    }
+
+    fn draw_blends(
+        &self,
+        descriptors: &Descriptors,
+        render_pass: &mut wgpu::RenderPass<'_>,
+        blends: &[PreparedBlend],
+        mask_mode: Option<MaskMode>,
+    ) {
+        let quad = &descriptors.quad;
+        render_pass.set_vertex_buffer(0, quad.vertex_buffer.slice(quad.vertices_pos.clone()));
+        render_pass.set_index_buffer(quad.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+
+        for blend in blends {
+            let pipelines = &self.pipelines.complex_blends[blend.blend_mode];
+            render_pass.set_pipeline(match mask_mode {
+                Some(mask_mode) => pipelines.pipeline_for(mask_mode),
+                None => pipelines.stencilless_pipeline(),
+            });
+            render_pass.set_bind_group(2, &blend.bind_group, &[]);
+            let (x, y, width, height) = match blend.region {
+                Some(region) => (region.x_min, region.y_min, region.width(), region.height()),
+                None => (0, 0, self.size.width, self.size.height),
+            };
+            render_pass.set_viewport(x as f32, y as f32, width as f32, height as f32, 0.0, 1.0);
+            render_pass.draw_indexed(quad.indices_quad.clone(), 0, 0..1);
+        }
+
+        render_pass.set_viewport(
+            0.0,
+            0.0,
+            self.size.width as f32,
+            self.size.height as f32,
+            0.0,
+            1.0,
+        );
     }
 
     pub fn quality(&self) -> StageQuality {

@@ -1,12 +1,13 @@
 use crate::backend::RenderTargetMode;
-use crate::blend::BlendType;
-use crate::blend::TrivialBlend;
+use crate::blend::{BlendType, TrivialBlend};
 use crate::buffer_pool::TexturePool;
 use crate::mesh::{DrawType, Mesh, as_mesh};
 use crate::surface::Surface;
-use crate::surface::bounds::{LayerArea, is_transparent, move_to_region, region_matrix};
+use crate::surface::bounds::{
+    Bounds, LayerArea, content_bounds, is_transparent, move_to_region, region_matrix,
+};
 use crate::surface::buffers::{ChunkBufferBuilder, ChunkBuffers, DrawOffsets, DrawVertices};
-use crate::surface::chunk::{Chunk, ChunkBlendMode, DrawCommand};
+use crate::surface::chunk::{BlendCommand, Chunk, DrawCommand};
 use crate::surface::mask::{MaskMode, MaskState};
 use crate::surface::target::{CommandTarget, PoolOrArcTexture};
 use crate::{Descriptors, PosUvVertex, as_texture};
@@ -74,6 +75,8 @@ struct WgpuCommandHandler<'encoder, 'global: 'encoder> {
     emulate_lines: bool,
 
     result: Vec<Chunk>,
+    blends: Vec<BlendCommand>,
+    postponed_blends: Vec<(BlendCommand, Bounds)>,
     current: Vec<DrawCommand>,
     chunk_buffer_builder: ChunkBufferBuilder,
     needs_stencil: bool,
@@ -115,6 +118,8 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
             emulate_lines,
 
             result: vec![],
+            blends: vec![],
+            postponed_blends: vec![],
             current: vec![],
             chunk_buffer_builder,
             needs_stencil: false,
@@ -127,15 +132,56 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
     fn chunk_blends(mut self, commands: CommandList) -> Vec<Chunk> {
         commands.execute(&mut self);
 
-        if !self.current.is_empty() {
-            self.result.push(Chunk::Draw {
-                chunk: self.current,
-                needs_stencil: self.needs_stencil,
-                chunk_buffer_builder: self.chunk_buffer_builder,
-            });
-        }
+        self.apply_postponed_blends();
+        self.finish_chunk();
 
         self.result
+    }
+
+    fn finish_chunk(&mut self) {
+        if self.current.is_empty() && self.blends.is_empty() {
+            return;
+        }
+        self.result.push(Chunk::Draw {
+            blends: mem::take(&mut self.blends),
+            chunk: mem::take(&mut self.current),
+            needs_stencil: self.needs_stencil,
+            chunk_buffer_builder: mem::replace(
+                &mut self.chunk_buffer_builder,
+                ChunkBufferBuilder::new(self.chunk_buffers, &self.descriptors.limits),
+            ),
+        });
+        self.needs_stencil = self.mask_state.count > 0;
+    }
+
+    fn apply_postponed_blends(&mut self) {
+        if self.postponed_blends.is_empty() {
+            return;
+        }
+        self.finish_chunk();
+        self.blends = mem::take(&mut self.postponed_blends)
+            .into_iter()
+            .map(|(blend, _)| blend)
+            .collect();
+    }
+
+    fn prepare_drawing(&mut self, bounds: impl FnOnce() -> Bounds) {
+        if self.postponed_blends.is_empty() {
+            return;
+        }
+        let bounds = bounds();
+        if self
+            .postponed_blends
+            .iter()
+            .any(|(_, blend_bounds)| blend_bounds.touches(bounds))
+        {
+            self.apply_postponed_blends();
+        }
+    }
+
+    fn postpone_blend(&mut self, blend: BlendCommand, bounds: Bounds) {
+        self.prepare_drawing(|| bounds);
+        self.postponed_blends.push((blend, bounds));
     }
 
     fn push_command(&mut self, command: DrawCommand) {
@@ -172,14 +218,7 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
                 self.push_command(command_builder(offsets));
             }
             Err((_, vertices)) => {
-                self.result.push(Chunk::Draw {
-                    chunk: mem::take(&mut self.current),
-                    needs_stencil: self.needs_stencil,
-                    chunk_buffer_builder: mem::replace(
-                        &mut self.chunk_buffer_builder,
-                        ChunkBufferBuilder::new(self.chunk_buffers, &self.descriptors.limits),
-                    ),
-                });
+                self.finish_chunk();
                 // The transform may already have been written to the old builder, but it's not valid
                 // in the new one - so we must write it again.
                 let new_instance = self
@@ -238,6 +277,13 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         let texture = as_texture(&bitmap);
 
         pixel_snapping.apply(&mut transform.matrix);
+        self.prepare_drawing(|| {
+            if transform.perspective_projection.is_some() || transform.tz != 0.0 {
+                return Bounds::EVERYTHING;
+            }
+            Bounds::from_size(region.width() as f32, region.height() as f32)
+                .transformed(&transform.matrix)
+        });
         transform.matrix *= Matrix::scale(region.width() as f32, region.height() as f32);
 
         let binds = texture.bind_group(
@@ -336,6 +382,10 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             | RenderBlendMode::Builtin(BlendMode::Alpha | BlendMode::Erase) => LayerArea::Full,
             _ => LayerArea::for_blend(&commands, self.width, self.height),
         };
+        let bounds = match area {
+            LayerArea::Part(_) => content_bounds(&commands.commands),
+            _ => Bounds::EVERYTHING,
+        };
         let region = match area {
             LayerArea::Empty => return,
             LayerArea::Full => None,
@@ -379,6 +429,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
 
         match blend_type {
             BlendType::Trivial(blend_mode) => {
+                self.prepare_drawing(|| bounds);
                 let transform = Transform {
                     matrix: self.layer_matrix(region),
                     tz: 0.0,
@@ -418,29 +469,23 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                     },
                 );
             }
-            blend_type => {
-                if !self.current.is_empty() {
-                    self.result.push(Chunk::Draw {
-                        chunk: mem::take(&mut self.current),
-                        needs_stencil: self.needs_stencil,
-                        chunk_buffer_builder: mem::replace(
-                            &mut self.chunk_buffer_builder,
-                            ChunkBufferBuilder::new(self.chunk_buffers, &self.descriptors.limits),
-                        ),
-                    });
-                }
-                let chunk_blend_mode = match blend_type {
-                    BlendType::Complex(complex) => ChunkBlendMode::Complex(complex),
-                    BlendType::Shader(shader) => ChunkBlendMode::Shader(shader),
-                    _ => unreachable!(),
-                };
-                self.result.push(Chunk::Blend {
+            BlendType::Complex(blend_mode) => {
+                self.postpone_blend(
+                    BlendCommand {
+                        texture: target.take_color_texture(),
+                        blend_mode,
+                        region,
+                    },
+                    bounds,
+                );
+            }
+            BlendType::Shader(shader) => {
+                self.apply_postponed_blends();
+                self.finish_chunk();
+                self.result.push(Chunk::ShaderBlend {
                     texture: target.take_color_texture(),
-                    blend_mode: chunk_blend_mode,
-                    needs_stencil: self.mask_state.count > 0,
-                    region,
+                    shader,
                 });
-                self.needs_stencil = self.mask_state.count > 0;
             }
         }
     }
@@ -464,6 +509,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
     }
 
     fn render_stage3d(&mut self, bitmap: BitmapHandle, mut transform: Transform) {
+        self.prepare_drawing(|| Bounds::EVERYTHING);
         {
             let texture = as_texture(&bitmap);
             transform.matrix *= Matrix::scale(
@@ -503,6 +549,12 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             return;
         }
         let mesh = as_mesh(&shape);
+        self.prepare_drawing(|| {
+            if transform.perspective_projection.is_some() || transform.tz != 0.0 {
+                return Bounds::EVERYTHING;
+            }
+            mesh.bounds.transformed(&transform.matrix)
+        });
         let mut instance = None;
         for draw in &mesh.draws {
             let indices = if self.mask_state.mode != MaskMode::DrawMaskStencil
@@ -553,6 +605,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
     }
 
     fn draw_rect(&mut self, color: Color, matrix: Matrix) {
+        self.prepare_drawing(|| Bounds::from_size(1.0, 1.0).transformed(&matrix));
         self.add_to_current(
             &Transform {
                 matrix,
@@ -572,6 +625,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             emulate_line(&mut cl, color, matrix);
             cl.execute(self);
         } else {
+            self.prepare_drawing(|| Bounds::EVERYTHING);
             matrix.tx += Twips::HALF_PX;
             matrix.ty += Twips::HALF_PX;
             self.add_to_current(
@@ -594,6 +648,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             emulate_line_rect(&mut cl, color, matrix);
             cl.execute(self);
         } else {
+            self.prepare_drawing(|| Bounds::EVERYTHING);
             matrix.tx += Twips::HALF_PX;
             matrix.ty += Twips::HALF_PX;
             self.add_to_current(
@@ -611,24 +666,28 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
     }
 
     fn push_mask(&mut self) {
+        self.apply_postponed_blends();
         self.needs_stencil = true;
         self.mask_state.push_mask();
         self.push_command(DrawCommand::SetMask(self.mask_state));
     }
 
     fn activate_mask(&mut self) {
+        self.apply_postponed_blends();
         self.needs_stencil = true;
         self.mask_state.activate_mask();
         self.push_command(DrawCommand::SetMask(self.mask_state));
     }
 
     fn deactivate_mask(&mut self) {
+        self.apply_postponed_blends();
         self.needs_stencil = true;
         self.mask_state.deactivate_mask();
         self.push_command(DrawCommand::SetMask(self.mask_state));
     }
 
     fn pop_mask(&mut self) {
+        self.apply_postponed_blends();
         self.needs_stencil = true;
         self.mask_state.pop_mask();
         self.push_command(DrawCommand::SetMask(self.mask_state));
@@ -641,6 +700,10 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
     ) {
         let area =
             LayerArea::for_alpha_mask(&maskee_commands, &mask_commands, self.width, self.height);
+        self.prepare_drawing(|| match area {
+            LayerArea::Part(_) => content_bounds(&maskee_commands.commands),
+            _ => Bounds::EVERYTHING,
+        });
         let region = match area {
             LayerArea::Empty => return,
             LayerArea::Full => None,

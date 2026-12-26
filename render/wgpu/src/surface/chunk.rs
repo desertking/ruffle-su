@@ -8,22 +8,22 @@ use ruffle_render::pixel_bender::PixelBenderShaderHandle;
 
 pub enum Chunk {
     Draw {
+        blends: Vec<BlendCommand>,
         chunk: Vec<DrawCommand>,
         needs_stencil: bool,
         chunk_buffer_builder: ChunkBufferBuilder,
     },
-    Blend {
+    ShaderBlend {
         texture: PoolOrArcTexture,
-        blend_mode: ChunkBlendMode,
-        needs_stencil: bool,
-        region: Option<PixelRegion>,
+        shader: PixelBenderShaderHandle,
     },
 }
 
 #[derive(Debug)]
-pub enum ChunkBlendMode {
-    Complex(ComplexBlend),
-    Shader(PixelBenderShaderHandle),
+pub struct BlendCommand {
+    pub texture: PoolOrArcTexture,
+    pub blend_mode: ComplexBlend,
+    pub region: Option<PixelRegion>,
 }
 
 #[derive(Debug)]

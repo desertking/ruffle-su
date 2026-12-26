@@ -7,6 +7,7 @@ use ruffle_render::transform::Transform;
 use swf::{BlendMode, ColorTransform, Fixed8, Twips};
 
 const PADDING: f32 = 2.0;
+const EDGE_TOLERANCE: f32 = 1.0 / 64.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Bounds {
@@ -24,7 +25,7 @@ impl Bounds {
         y_max: f32::NEG_INFINITY,
     };
 
-    const EVERYTHING: Self = Self {
+    pub const EVERYTHING: Self = Self {
         x_min: f32::NEG_INFINITY,
         y_min: f32::NEG_INFINITY,
         x_max: f32::INFINITY,
@@ -49,6 +50,21 @@ impl Bounds {
         self.y_min = self.y_min.min(y);
         self.x_max = self.x_max.max(x);
         self.y_max = self.y_max.max(y);
+    }
+
+    pub fn touches(self, other: Self) -> bool {
+        let shared = self.touched_pixels().intersection(other.touched_pixels());
+        shared.x_min < shared.x_max && shared.y_min < shared.y_max
+    }
+
+    fn touched_pixels(self) -> Self {
+        let inset = PADDING + EDGE_TOLERANCE;
+        Self {
+            x_min: (self.x_min + inset).floor(),
+            y_min: (self.y_min + inset).floor(),
+            x_max: (self.x_max - inset).ceil(),
+            y_max: (self.y_max - inset).ceil(),
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -80,7 +96,7 @@ impl Bounds {
         }
     }
 
-    fn transformed(self, matrix: &Matrix) -> Self {
+    pub fn transformed(self, matrix: &Matrix) -> Self {
         if self.is_empty() {
             return Self::EMPTY;
         }
@@ -208,7 +224,7 @@ fn can_move(commands: &[Command]) -> bool {
     })
 }
 
-fn content_bounds(commands: &[Command]) -> Bounds {
+pub fn content_bounds(commands: &[Command]) -> Bounds {
     let mut result = Bounds::EMPTY;
     let mut masker = None;
     let mut clearing_mask = false;
@@ -364,5 +380,26 @@ mod tests {
                 is_full
             );
         }
+    }
+
+    #[test]
+    fn neighbours_touch_only_when_they_share_pixels() {
+        let bounds = |x: f32, width: f32| {
+            Bounds::from_size(1.0, 1.0).transformed(&Matrix::create_box(
+                width,
+                20.0,
+                Twips::from_pixels(x as f64),
+                Twips::from_pixels(5.0),
+            ))
+        };
+        let tile = bounds(100.0, 40.0);
+        assert!(!tile.touches(bounds(140.0, 40.0)));
+        assert!(!tile.touches(bounds(60.0, 40.0)));
+        assert!(tile.touches(bounds(139.5, 40.0)));
+        assert!(tile.touches(bounds(110.0, 5.0)));
+        assert!(!bounds(100.0, 40.5).touches(bounds(141.0, 40.0)));
+        assert!(bounds(100.0, 40.5).touches(bounds(140.5, 40.0)));
+        assert!(tile.touches(Bounds::EVERYTHING));
+        assert!(!tile.touches(Bounds::EMPTY));
     }
 }
