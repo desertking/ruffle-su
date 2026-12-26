@@ -1,0 +1,7 @@
+frame 0: over.onRollOver
+hide over
+frame 4: under.onRollOver
+hide under
+show both
+frame 10: over.onRollOver
+done

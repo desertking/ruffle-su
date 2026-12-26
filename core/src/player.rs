@@ -1509,6 +1509,10 @@ impl Player {
         }
     }
 
+    fn hover_may_have_ended(hovered: DisplayObject<'_>) -> bool {
+        !hovered.visible() || (!hovered.movie().is_action_script_3() && hovered.avm1_removed())
+    }
+
     /// Updates the hover state of buttons.
     fn update_mouse_state(
         &mut self,
@@ -1529,7 +1533,13 @@ impl Player {
                 && changed_mouse_buttons.is_empty()
                 && context.mouse_data.hovered.is_some();
 
-            let new_over_object = if mouse_in_stage {
+            let needs_pick = !skip_mouse_hover
+                || context
+                    .mouse_data
+                    .hovered
+                    .is_none_or(|hovered| Self::hover_may_have_ended(hovered.as_displayobject()));
+
+            let new_over_object = if mouse_in_stage && needs_pick {
                 run_mouse_pick(context, true)
             } else {
                 None
