@@ -37,6 +37,7 @@ pub use globals::sound::start as start_sound;
 pub use object::{NativeObject, Object, ObjectHandle, ObjectPtr};
 pub use property::Attribute;
 pub use property_map::PropertyMap;
+pub(crate) use property_map::note_name;
 use ruffle_common::avm_string::AvmString;
 use ruffle_wstr::WStr;
 pub use runtime::Avm1;

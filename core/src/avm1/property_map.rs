@@ -10,6 +10,20 @@ use gc_arena::Collect;
 use indexmap::map::RawEntryApiV1;
 use indexmap::{Equivalent, IndexMap};
 use std::hash::{BuildHasher, Hash, Hasher};
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub static BUTTON_HANDLERS: LazyLock<[&WStr; 7]> = LazyLock::new(|| {
+    [
+        WStr::from_units(b"onDragOver"),
+        WStr::from_units(b"onDragOut"),
+        WStr::from_units(b"onPress"),
+        WStr::from_units(b"onRelease"),
+        WStr::from_units(b"onReleaseOutside"),
+        WStr::from_units(b"onRollOut"),
+        WStr::from_units(b"onRollOver"),
+    ]
+});
 
 type FnvIndexMap<K, V> = IndexMap<K, V, FnvBuildHasher>;
 
@@ -164,8 +178,30 @@ pub struct VacantEntry<'gc, 'a, V> {
 
 impl<V> VacantEntry<'_, '_, V> {
     pub fn insert(self, value: V) {
+        note_name(&self.key);
         self.map.insert(PropertyName(self.key), value);
     }
+}
+
+static BUTTON_HANDLER_NAMED: AtomicBool = AtomicBool::new(false);
+
+pub fn button_handler_was_named() -> bool {
+    BUTTON_HANDLER_NAMED.load(Ordering::Relaxed)
+}
+
+pub fn note_name(name: &WStr) {
+    if is_button_handler(name) {
+        BUTTON_HANDLER_NAMED.store(true, Ordering::Relaxed);
+    }
+}
+
+fn is_button_handler(name: &WStr) -> bool {
+    name.len() > 2
+        && string_utils::swf_to_lowercase(name.at(0)) == u16::from(b'o')
+        && string_utils::swf_to_lowercase(name.at(1)) == u16::from(b'n')
+        && BUTTON_HANDLERS
+            .iter()
+            .any(|handler| name.eq_ignore_case(handler))
 }
 
 pub fn hash_key(key: &WStr) -> u64 {
@@ -222,4 +258,43 @@ fn swf_hash_string_ignore_case<H: Hasher>(s: &WStr, state: &mut H) {
     s.iter()
         .for_each(|c| string_utils::swf_to_lowercase(c).hash(state));
     state.write_u8(0xff);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gc_arena::arena::rootless_mutate;
+
+    #[test]
+    fn button_handler_names_are_recognised() {
+        for name in [
+            &b"onPress"[..],
+            b"ONRELEASE",
+            b"onReleaseOutside",
+            b"onDragOut",
+            b"onRollOver",
+        ] {
+            assert!(is_button_handler(WStr::from_units(name)));
+        }
+        for name in [
+            &b"onEnterFrame"[..],
+            b"onData",
+            b"onPresse",
+            b"on",
+            b"_onPress",
+            b"x",
+            b"",
+        ] {
+            assert!(!is_button_handler(WStr::from_units(name)));
+        }
+    }
+
+    #[test]
+    fn inserted_button_handlers_are_noted() {
+        rootless_mutate(|mc| {
+            let mut map = PropertyMap::new();
+            map.insert(AvmString::new_utf8_bytes(mc, b"onpress"), 1, true);
+            assert!(button_handler_was_named());
+        });
+    }
 }

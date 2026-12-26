@@ -725,6 +725,7 @@ impl<'gc> DisplayObjectBase<'gc> {
     }
 
     fn set_name(this: &Write<Self>, name: AvmString<'gc>) {
+        crate::avm1::note_name(&name);
         unlock!(this, Self, name).set(Some(name));
         bump_path_epoch();
     }

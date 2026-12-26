@@ -3,7 +3,7 @@ use crate::avm1::error::Error;
 use crate::avm1::function::{ExecutionName, ExecutionReason, FunctionObject};
 use crate::avm1::object::{NativeObject, stage_object};
 use crate::avm1::property::{Attribute, Property};
-use crate::avm1::property_map::{self, Entry, PropertyMap};
+use crate::avm1::property_map::{self, BUTTON_HANDLERS, Entry, PropertyMap};
 use crate::avm1::{ObjectPtr, Value};
 use crate::context::UpdateContext;
 use crate::display_object::{DisplayObject, TDisplayObject as _, TDisplayObjectContainer as _};
@@ -18,18 +18,6 @@ use std::cell::Ref;
 use std::sync::LazyLock;
 
 use super::super_object::SuperObject;
-
-static BUTTON_HANDLERS: LazyLock<[&WStr; 7]> = LazyLock::new(|| {
-    [
-        WStr::from_units(b"onDragOver"),
-        WStr::from_units(b"onDragOut"),
-        WStr::from_units(b"onPress"),
-        WStr::from_units(b"onRelease"),
-        WStr::from_units(b"onReleaseOutside"),
-        WStr::from_units(b"onRollOut"),
-        WStr::from_units(b"onRollOver"),
-    ]
-});
 
 static BUTTON_HANDLER_HASHES: LazyLock<[u64; 7]> =
     LazyLock::new(|| BUTTON_HANDLERS.map(property_map::hash_key));
@@ -832,6 +820,10 @@ impl<'gc> Object<'gc> {
     }
 
     pub fn has_button_handler(self, activation: &mut Activation<'_, 'gc>) -> bool {
+        if !property_map::button_handler_was_named() {
+            return false;
+        }
+
         let case_sensitive = activation.is_case_sensitive();
         let handlers = &*BUTTON_HANDLERS;
         let hashes = &*BUTTON_HANDLER_HASHES;
