@@ -3,8 +3,13 @@ use crate::buffer_pool::{AlwaysCompatible, PoolEntry, TexturePool};
 use crate::descriptors::Descriptors;
 use crate::globals::Globals;
 use crate::utils::run_copy_pipeline;
+use ruffle_render::bitmap::PixelRegion;
 use std::cell::OnceCell;
 use std::sync::Arc;
+
+const BLEND_BUFFER_USAGES: wgpu::TextureUsages = wgpu::TextureUsages::TEXTURE_BINDING
+    .union(wgpu::TextureUsages::COPY_DST)
+    .union(wgpu::TextureUsages::COPY_SRC);
 
 #[derive(Debug)]
 pub struct ResolveBuffer {
@@ -397,33 +402,60 @@ impl CommandTarget {
                 descriptors,
                 self.size,
                 self.format,
-                wgpu::TextureUsages::TEXTURE_BINDING
-                    | wgpu::TextureUsages::COPY_DST
-                    | wgpu::TextureUsages::COPY_SRC,
+                BLEND_BUFFER_USAGES,
                 pool,
             )
         });
+        self.copy_color_to(
+            blend_buffer,
+            wgpu::Origin3d::ZERO,
+            self.frame_buffer.size(),
+            encoder,
+        );
+        blend_buffer
+    }
+
+    pub fn copy_region(
+        &self,
+        descriptors: &Descriptors,
+        pool: &mut TexturePool,
+        encoder: &mut wgpu::CommandEncoder,
+        region: PixelRegion,
+    ) -> BlendBuffer {
+        let size = wgpu::Extent3d {
+            width: region.width(),
+            height: region.height(),
+            depth_or_array_layers: 1,
+        };
+        let blend_buffer =
+            BlendBuffer::new(descriptors, size, self.format, BLEND_BUFFER_USAGES, pool);
+        let origin = wgpu::Origin3d {
+            x: region.x_min,
+            y: region.y_min,
+            z: 0,
+        };
+        self.copy_color_to(&blend_buffer, origin, size, encoder);
+        blend_buffer
+    }
+
+    fn copy_color_to(
+        &self,
+        blend_buffer: &BlendBuffer,
+        origin: wgpu::Origin3d,
+        size: wgpu::Extent3d,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
         self.ensure_cleared(encoder);
         encoder.copy_texture_to_texture(
             wgpu::TexelCopyTextureInfo {
-                texture: self
-                    .resolve_buffer
-                    .as_ref()
-                    .map(|b| b.texture())
-                    .unwrap_or_else(|| self.frame_buffer.texture()),
+                texture: self.color_texture(),
                 mip_level: 0,
-                origin: Default::default(),
+                origin,
                 aspect: Default::default(),
             },
-            wgpu::TexelCopyTextureInfo {
-                texture: blend_buffer.texture(),
-                mip_level: 0,
-                origin: Default::default(),
-                aspect: Default::default(),
-            },
-            self.frame_buffer.size(),
+            blend_buffer.texture().as_image_copy(),
+            size,
         );
-        blend_buffer
     }
 
     pub fn color_view(&self) -> &wgpu::TextureView {

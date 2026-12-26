@@ -3,7 +3,7 @@ use ruffle_render::bitmap::{
     Bitmap, BitmapFormat, BitmapHandle, BitmapSize, BitmapSource, OffscreenBitmap, PixelRegion,
     PixelSnapping, SyncHandle,
 };
-use ruffle_render::commands::{CommandHandler, CommandList};
+use ruffle_render::commands::{CommandHandler, CommandList, RenderBlendMode};
 use ruffle_render::cpu_filter;
 use ruffle_render::filters::Filter;
 use ruffle_render::matrix::Matrix;
@@ -15,10 +15,10 @@ use ruffle_render_wgpu::target::TextureTarget;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use swf::{
-    BlurFilter, BlurFilterFlags, Color, ColorTransform, DropShadowFilter, DropShadowFilterFlags,
-    FillStyle, Fixed8, Fixed16, GlowFilter, GlowFilterFlags, Gradient, GradientInterpolation,
-    GradientRecord, GradientSpread, LineCapStyle, LineJoinStyle, LineStyle, Point, Rectangle,
-    Twips,
+    BlendMode, BlurFilter, BlurFilterFlags, Color, ColorTransform, DropShadowFilter,
+    DropShadowFilterFlags, FillStyle, Fixed8, Fixed16, GlowFilter, GlowFilterFlags, Gradient,
+    GradientInterpolation, GradientRecord, GradientSpread, LineCapStyle, LineJoinStyle, LineStyle,
+    Point, Rectangle, Twips,
 };
 
 const SIZE: u32 = 96;
@@ -955,4 +955,103 @@ fn cpu_filters_take_large_sources_only_after_readbacks() {
             .apply_filter_cpu(&filter, &huge, 800, 450)
             .is_none()
     );
+}
+
+fn blended(content: CommandList, mode: BlendMode, whole_layer: bool) -> CommandList {
+    let mut inner = content;
+    if whole_layer {
+        inner.blend(
+            CommandList::new(),
+            RenderBlendMode::Builtin(BlendMode::Erase),
+        );
+    }
+    let mut commands = CommandList::new();
+    commands.blend(inner, RenderBlendMode::Builtin(mode));
+    commands
+}
+
+#[test]
+fn small_blend_layers_match_whole_layers() {
+    let Some(mut renderer) = scene_renderer("small blend layers") else {
+        return;
+    };
+    let gradient = renderer.register_shape(gradient_shapes().remove(0), &NoBitmaps);
+    let masker = renderer.register_shape(
+        shape(
+            30,
+            vec![fill(
+                FillStyle::Color(Color::BLACK),
+                star(48.0, 48.0, 40.0),
+                FillRule::NonZero,
+            )],
+        ),
+        &NoBitmaps,
+    );
+    let color = Color::from_rgba(0x9040_C080);
+    let small = |x: f64, y: f64| Transform {
+        matrix: scaled(0.3, 0.35, x, y),
+        ..Default::default()
+    };
+    let mut scenes = vec![];
+    for (x, y) in [(20.3, 31.7), (-9.5, 4.0), (80.2, 77.4)] {
+        let mut scene = CommandList::new();
+        scene.render_shape(gradient.clone(), small(x, y));
+        scene.draw_rect(color, scaled(12.5, 9.25, x + 3.0, y + 4.5));
+        scenes.push(scene);
+    }
+    let mut masked = CommandList::new();
+    masked.push_mask();
+    masked.render_shape(masker.clone(), small(40.0, 10.0));
+    masked.activate_mask();
+    masked.render_shape(gradient.clone(), Transform::default());
+    masked.deactivate_mask();
+    masked.render_shape(masker, small(40.0, 10.0));
+    masked.pop_mask();
+    scenes.push(masked);
+    let mut nested = CommandList::new();
+    nested.render_shape(gradient, small(10.0, 50.0));
+    nested.blend(
+        scenes[0].clone(),
+        RenderBlendMode::Builtin(BlendMode::Overlay),
+    );
+    scenes.push(nested);
+    let mut alpha_mask = CommandList::new();
+    alpha_mask.render_alpha_mask(scenes[0].clone(), scenes[4].clone());
+    scenes.push(alpha_mask);
+
+    for quality in [StageQuality::Low, StageQuality::High] {
+        for (index, scene) in scenes.iter().enumerate() {
+            for mode in [
+                BlendMode::Layer,
+                BlendMode::Multiply,
+                BlendMode::Screen,
+                BlendMode::Difference,
+                BlendMode::Add,
+                BlendMode::Subtract,
+                BlendMode::Overlay,
+                BlendMode::HardLight,
+            ] {
+                let part = render_gpu(
+                    &mut renderer,
+                    &background(2),
+                    blended(scene.clone(), mode, false),
+                    quality,
+                );
+                let whole = render_gpu(
+                    &mut renderer,
+                    &background(2),
+                    blended(scene.clone(), mode, true),
+                    quality,
+                );
+                let diff = compare(&part, &whole);
+                assert!(
+                    diff.max <= 8 && diff.above_one <= 4 && diff.coverage_mismatch == 0,
+                    "scene {index} {mode:?} {quality:?}: max {}, {} pixels above one",
+                    diff.max,
+                    diff.above_one
+                );
+                assert_ne!(part, background(2), "scene {index} {mode:?} is empty");
+            }
+        }
+    }
 }

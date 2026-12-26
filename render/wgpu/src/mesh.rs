@@ -1,4 +1,5 @@
 use crate::backend::WgpuRenderBackend;
+use crate::surface::bounds::Bounds;
 use crate::target::RenderTarget;
 use crate::{Descriptors, GradientUniforms, PosColorVertex, PosUvVertex, as_texture};
 use std::any::Any;
@@ -19,6 +20,7 @@ pub struct Mesh {
     pub draws: Vec<Draw>,
     pub vertex_buffer: wgpu::Buffer,
     pub index_buffer: wgpu::Buffer,
+    pub bounds: Bounds,
     pub cpu: Option<CpuMesh>,
 }
 

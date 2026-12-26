@@ -4,6 +4,7 @@ use crate::blend::TrivialBlend;
 use crate::buffer_pool::TexturePool;
 use crate::mesh::{DrawType, Mesh, as_mesh};
 use crate::surface::Surface;
+use crate::surface::bounds::{LayerArea, is_transparent, move_to_region, region_matrix};
 use crate::surface::buffers::{ChunkBufferBuilder, ChunkBuffers, DrawOffsets, DrawVertices};
 use crate::surface::chunk::{Chunk, ChunkBlendMode, DrawCommand};
 use crate::surface::mask::{MaskMode, MaskState};
@@ -17,7 +18,7 @@ use ruffle_render::matrix::Matrix;
 use ruffle_render::quality::StageQuality;
 use ruffle_render::transform::Transform;
 use std::mem;
-use swf::{BlendMode, Color, ColorTransform, Fixed8, Twips};
+use swf::{BlendMode, Color, ColorTransform, Twips};
 use wgpu::Backend;
 use wgpu_profiler::Scope;
 
@@ -195,6 +196,26 @@ impl<'encoder, 'global: 'encoder> WgpuCommandHandler<'encoder, 'global> {
         }
     }
 
+    fn layer_surface(&self, region: Option<PixelRegion>) -> Surface {
+        let (width, height) = region.map_or((self.width, self.height), |region| {
+            (region.width(), region.height())
+        });
+        Surface::new(
+            self.descriptors,
+            self.quality,
+            width,
+            height,
+            wgpu::TextureFormat::Rgba8Unorm,
+        )
+    }
+
+    fn layer_matrix(&self, region: Option<PixelRegion>) -> Matrix {
+        region.map_or_else(
+            || Matrix::scale(self.width as f32, self.height as f32),
+            region_matrix,
+        )
+    }
+
     fn is_invisible(&self, transform: &Transform) -> bool {
         matches!(
             self.mask_state.mode,
@@ -310,13 +331,20 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                 return;
             }
         }
-        let surface = Surface::new(
-            self.descriptors,
-            self.quality,
-            self.width,
-            self.height,
-            wgpu::TextureFormat::Rgba8Unorm,
-        );
+        let area = match &blend_mode {
+            RenderBlendMode::Shader(_)
+            | RenderBlendMode::Builtin(BlendMode::Alpha | BlendMode::Erase) => LayerArea::Full,
+            _ => LayerArea::for_blend(&commands, self.width, self.height),
+        };
+        let region = match area {
+            LayerArea::Empty => return,
+            LayerArea::Full => None,
+            LayerArea::Part(region) => {
+                commands = move_to_region(commands, region);
+                Some(region)
+            }
+        };
+        let surface = self.layer_surface(region);
         let target_layer = if let RenderBlendMode::Builtin(BlendMode::Layer) = &blend_mode {
             LayerRef::Current
         } else {
@@ -352,7 +380,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
         match blend_type {
             BlendType::Trivial(blend_mode) => {
                 let transform = Transform {
-                    matrix: Matrix::scale(target.width() as f32, target.height() as f32),
+                    matrix: self.layer_matrix(region),
                     tz: 0.0,
                     color_transform: Default::default(),
                     perspective_projection: None,
@@ -410,6 +438,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
                     texture: target.take_color_texture(),
                     blend_mode: chunk_blend_mode,
                     needs_stencil: self.mask_state.count > 0,
+                    region,
                 });
                 self.needs_stencil = self.mask_state.count > 0;
             }
@@ -605,14 +634,23 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
         self.push_command(DrawCommand::SetMask(self.mask_state));
     }
 
-    fn render_alpha_mask(&mut self, maskee_commands: CommandList, mask_commands: CommandList) {
-        let surface = Surface::new(
-            self.descriptors,
-            self.quality,
-            self.width,
-            self.height,
-            wgpu::TextureFormat::Rgba8Unorm,
-        );
+    fn render_alpha_mask(
+        &mut self,
+        mut maskee_commands: CommandList,
+        mut mask_commands: CommandList,
+    ) {
+        let area =
+            LayerArea::for_alpha_mask(&maskee_commands, &mask_commands, self.width, self.height);
+        let region = match area {
+            LayerArea::Empty => return,
+            LayerArea::Full => None,
+            LayerArea::Part(region) => {
+                maskee_commands = move_to_region(maskee_commands, region);
+                mask_commands = move_to_region(mask_commands, region);
+                Some(region)
+            }
+        };
+        let surface = self.layer_surface(region);
 
         let maskee = surface.draw_commands(
             RenderTargetMode::FreshWithColor(wgpu::Color::TRANSPARENT),
@@ -626,7 +664,7 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             self.texture_pool,
         );
         maskee.ensure_cleared(self.draw_encoder);
-        let matrix = Matrix::scale(maskee.width() as f32, maskee.height() as f32);
+        let matrix = self.layer_matrix(region);
         let maskee = maskee.take_color_texture();
 
         let mask = surface.draw_commands(
@@ -684,10 +722,6 @@ impl CommandHandler for WgpuCommandHandler<'_, '_> {
             },
         );
     }
-}
-
-fn is_transparent(color_transform: &ColorTransform) -> bool {
-    color_transform.a_multiply <= Fixed8::ZERO && color_transform.a_add <= 0
 }
 
 fn is_transparent_content(commands: &[Command]) -> bool {

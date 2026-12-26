@@ -4,6 +4,7 @@ use crate::context3d::WgpuContext3D;
 use crate::filters::FilterSource;
 use crate::mesh::{CommonGradient, Mesh, PendingDraw, as_mesh};
 use crate::pixel_bender::{ShaderMode, run_pixelbender_shader_impl};
+use crate::surface::bounds::Bounds;
 use crate::surface::buffers::ChunkBuffers;
 use crate::surface::{LayerRef, Surface};
 use crate::target::{MaybeOwnedBuffer, TextureTarget};
@@ -95,6 +96,7 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
 }
 
 const CPU_RASTER_CREDIT: u32 = 64;
+const TEXTURE_POOL_IDLE_FRAMES: u64 = 60;
 const OFFSCREEN_TEXTURE_POOL_IDLE_FRAMES: u64 = 2;
 const OFFSCREEN_REGION_PADDING: u32 = 2;
 const OFFSCREEN_REGION_GRANULARITY: u32 = 256;
@@ -317,6 +319,11 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
                 .tessellate_shape_with_scale(shape, bitmap_source, scale);
         let cpu = CpuMesh::from_mesh(&lyon_mesh, MAX_CPU_MESH_VERTICES);
 
+        let mut mesh_bounds = Bounds::EMPTY;
+        for vertex in lyon_mesh.draws.iter().flat_map(|draw| &draw.vertices) {
+            mesh_bounds.add_point(vertex.x, vertex.y);
+        }
+
         let mut draws = Vec::with_capacity(lyon_mesh.draws.len());
         let mut uniform_buffer = BufferBuilder::new(
             &self.descriptors.limits,
@@ -376,6 +383,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             draws,
             vertex_buffer,
             index_buffer,
+            bounds: mesh_bounds,
             cpu,
         }
     }
@@ -710,6 +718,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
 
         self.active_frame
             .submit_for_target(&self.descriptors, &self.target, frame_output);
+        self.texture_pool.end_frame(TEXTURE_POOL_IDLE_FRAMES);
         self.offscreen_texture_pool
             .end_frame(OFFSCREEN_TEXTURE_POOL_IDLE_FRAMES);
         self.profiler
