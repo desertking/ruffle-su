@@ -263,6 +263,12 @@ fn bump_path_epoch() {
     PATH_EPOCH.fetch_add(1, AtomicOrdering::Relaxed);
 }
 
+static ORPHAN_WAKE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub fn orphan_wake_epoch() -> u64 {
+    ORPHAN_WAKE_EPOCH.load(AtomicOrdering::Relaxed)
+}
+
 static TRANSFORM_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 fn bump_transform_epoch() {
@@ -434,7 +440,10 @@ impl<'gc> DisplayObjectBase<'gc> {
         bump_path_epoch();
         self.clear_timeline_idle();
         self.invalidate_bounds();
-        let flags_to_keep = self.flags.get() & DisplayObjectFlags::LOCK_ROOT;
+        let flags_to_keep = self.flags.get()
+            & (DisplayObjectFlags::LOCK_ROOT
+                | DisplayObjectFlags::ORPHAN_LISTED
+                | DisplayObjectFlags::ORPHAN_PARKED);
         self.flags.set(
             flags_to_keep | DisplayObjectFlags::VISIBLE | DisplayObjectFlags::FRAME_WORK_PENDING,
         );
@@ -766,6 +775,9 @@ impl<'gc> DisplayObjectBase<'gc> {
     fn set_parent_ignoring_orphan_list(this: &Write<Self>, parent: Option<DisplayObject<'gc>>) {
         this.invalidate_parent_bounds();
         unlock!(this, Self, parent).set(parent);
+        if parent.is_some() {
+            this.wake_parked_orphan();
+        }
         bump_transform_epoch();
         bump_path_epoch();
         this.mark_frame_work_pending();
@@ -809,6 +821,28 @@ impl<'gc> DisplayObjectBase<'gc> {
         }
     }
 
+    fn wake_parked_orphan(&self) {
+        if self.orphan_parked() {
+            ORPHAN_WAKE_EPOCH.fetch_add(1, AtomicOrdering::Relaxed);
+        }
+    }
+
+    pub fn orphan_listed(&self) -> bool {
+        self.contains_flag(DisplayObjectFlags::ORPHAN_LISTED)
+    }
+
+    pub fn set_orphan_listed(&self, value: bool) {
+        self.set_flag(DisplayObjectFlags::ORPHAN_LISTED, value);
+    }
+
+    pub fn orphan_parked(&self) -> bool {
+        self.contains_flag(DisplayObjectFlags::ORPHAN_PARKED)
+    }
+
+    pub fn set_orphan_parked(&self, value: bool) {
+        self.set_flag(DisplayObjectFlags::ORPHAN_PARKED, value);
+    }
+
     pub fn timeline_idle(&self) -> bool {
         self.contains_flag(DisplayObjectFlags::TIMELINE_IDLE)
     }
@@ -826,6 +860,7 @@ impl<'gc> DisplayObjectBase<'gc> {
             return;
         }
         self.set_flag(DisplayObjectFlags::TIMELINE_IDLE, false);
+        self.wake_parked_orphan();
         let mut node = self.parent();
         while let Some(object) = node {
             let base = object.base();
@@ -833,6 +868,7 @@ impl<'gc> DisplayObjectBase<'gc> {
                 break;
             }
             base.set_flag(DisplayObjectFlags::TIMELINE_IDLE, false);
+            base.wake_parked_orphan();
             node = base.parent();
         }
     }
@@ -3355,6 +3391,10 @@ bitflags! {
         const TIMELINE_IDLE           = 1 << 18;
 
         const FRAME_WORK_PENDING      = 1 << 19;
+
+        const ORPHAN_LISTED           = 1 << 20;
+
+        const ORPHAN_PARKED           = 1 << 21;
     }
 }
 

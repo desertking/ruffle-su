@@ -1,0 +1,66 @@
+tick 1
+tick 2
+tick 3
+tick 4
+wake 3, 0, 2
+tick 5
+clip 0 frame 2
+clip 2 frame 2
+clip 3 frame 2
+tick 6
+clip 0 frame 3
+clip 2 frame 3
+clip 3 frame 3
+tick 7
+tick 8
+tick 9
+tick 10
+wake 2, which wakes others
+tick 11
+clip 2 frame 2
+clip 2 wakes 4 and 0
+tick 12
+clip 0 frame 2
+clip 2 frame 3
+clip 4 frame 2
+tick 13
+clip 0 frame 3
+clip 4 frame 3
+tick 14
+tick 15
+add and remove 1 within a tick, add 0
+tick 16
+tick 17
+remove 0, wake all
+tick 18
+clip 1 frame 2
+clip 2 frame 2
+clip 3 frame 2
+clip 4 frame 2
+clip 0 frame 2
+tick 19
+clip 1 frame 3
+clip 2 frame 3
+clip 3 frame 3
+clip 4 frame 3
+clip 0 frame 3
+tick 20
+tick 21
+tick 22
+tick 23
+wake all again
+tick 24
+clip 1 frame 2
+clip 2 frame 2
+clip 3 frame 2
+clip 4 frame 2
+clip 0 frame 2
+tick 25
+clip 1 frame 3
+clip 2 frame 3
+clip 3 frame 3
+clip 4 frame 3
+clip 0 frame 3
+tick 26
+tick 27
+tick 28
