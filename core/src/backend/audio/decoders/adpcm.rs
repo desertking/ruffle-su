@@ -1,5 +1,4 @@
 use super::{Decoder, SeekableDecoder, SoundStreamInfo, Substream, SubstreamTagReader};
-use bitstream_io::{BigEndian, BitRead, BitReader};
 use ruffle_common::buffer::Slice;
 use std::io::{Cursor, Read};
 use swf::SoundFormat;
@@ -20,58 +19,32 @@ const STEP_TABLE: [u16; 89] = [
     10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
 ];
 
-const SAMPLE_DELTA_CALCULATOR: [fn(u16, u32) -> u16; 4] = [
-    // 2 bits
-    |step: u16, magnitude: u32| {
-        let mut delta = step >> 1;
-        if magnitude & 1 != 0 {
-            delta += step;
-        };
-        delta
-    },
-    // 3 bits
-    |step: u16, magnitude: u32| {
-        let mut delta = step >> 2;
-        if magnitude & 1 != 0 {
-            delta += step >> 1;
+static DELTA_TABLE: [[[u16; 16]; STEP_TABLE.len()]; 4] = {
+    let mut table = [[[0; 16]; STEP_TABLE.len()]; 4];
+    let mut magnitude_bits = 1;
+    while magnitude_bits <= 4 {
+        let mut step_index = 0;
+        while step_index < STEP_TABLE.len() {
+            let step = STEP_TABLE[step_index];
+            let mut magnitude = 0;
+            while magnitude < 1 << magnitude_bits {
+                let mut delta = step >> magnitude_bits;
+                let mut bit = 0;
+                while bit < magnitude_bits {
+                    if magnitude & (1 << bit) != 0 {
+                        delta += step >> (magnitude_bits - 1 - bit);
+                    }
+                    bit += 1;
+                }
+                table[magnitude_bits - 1][step_index][magnitude] = delta;
+                magnitude += 1;
+            }
+            step_index += 1;
         }
-        if magnitude & 2 != 0 {
-            delta += step;
-        }
-        delta
-    },
-    // 4 bits
-    |step: u16, magnitude: u32| {
-        let mut delta = step >> 3;
-        if magnitude & 1 != 0 {
-            delta += step >> 2;
-        }
-        if magnitude & 2 != 0 {
-            delta += step >> 1;
-        }
-        if magnitude & 4 != 0 {
-            delta += step;
-        }
-        delta
-    },
-    // 5 bits
-    |step: u16, magnitude: u32| {
-        let mut delta = step >> 4;
-        if magnitude & 1 != 0 {
-            delta += step >> 3;
-        }
-        if magnitude & 2 != 0 {
-            delta += step >> 2;
-        }
-        if magnitude & 4 != 0 {
-            delta += step >> 1;
-        }
-        if magnitude & 8 != 0 {
-            delta += step;
-        }
-        delta
-    },
-];
+        magnitude_bits += 1;
+    }
+    table
+};
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -85,19 +58,75 @@ struct Channel {
     step_index: i16,
 }
 
+struct ChunkedBitReader<R> {
+    inner: R,
+    chunk: [u8; 64],
+    chunk_pos: usize,
+    chunk_len: usize,
+
+    bits: u64,
+    num_bits: u32,
+}
+
+impl<R: Read> ChunkedBitReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            chunk: [0; 64],
+            chunk_pos: 0,
+            chunk_len: 0,
+            bits: 0,
+            num_bits: 0,
+        }
+    }
+
+    fn into_inner(self) -> R {
+        self.inner
+    }
+
+    #[inline]
+    fn read(&mut self, count: u32) -> Option<u32> {
+        if self.num_bits < count {
+            self.refill();
+            if self.num_bits < count {
+                return None;
+            }
+        }
+        let value = (self.bits >> (64 - count)) as u32;
+        self.bits <<= count;
+        self.num_bits -= count;
+        Some(value)
+    }
+
+    #[cold]
+    fn refill(&mut self) {
+        while self.num_bits <= 56 {
+            if self.chunk_pos == self.chunk_len {
+                self.chunk_pos = 0;
+                self.chunk_len = self.inner.read(&mut self.chunk).unwrap_or(0);
+                if self.chunk_len == 0 {
+                    return;
+                }
+            }
+            self.bits |= u64::from(self.chunk[self.chunk_pos]) << (56 - self.num_bits);
+            self.chunk_pos += 1;
+            self.num_bits += 8;
+        }
+    }
+}
+
 pub struct AdpcmDecoder<R: Read> {
-    inner: BitReader<R, BigEndian>,
+    inner: ChunkedBitReader<R>,
     sample_rate: u16,
     bits_per_sample: usize,
     sample_num: u16,
     channels: Vec<Channel>,
-    decoder: fn(u16, u32) -> u16,
 }
 
 impl<R: Read> AdpcmDecoder<R> {
     pub fn new(inner: R, is_stereo: bool, sample_rate: u16) -> Result<Self, Error> {
-        let mut reader = BitReader::new(inner);
-        let bits_per_sample = reader.read::<2, u8>().map_err(|_| Error::Invalid)? as usize + 2;
+        let mut reader = ChunkedBitReader::new(inner);
+        let bits_per_sample = reader.read(2).ok_or(Error::Invalid)? as usize + 2;
 
         let num_channels = if is_stereo { 2 } else { 1 };
 
@@ -107,7 +136,6 @@ impl<R: Read> AdpcmDecoder<R> {
             bits_per_sample,
             sample_num: 0,
             channels: vec![Default::default(); num_channels],
-            decoder: SAMPLE_DELTA_CALCULATOR[bits_per_sample - 2],
         })
     }
 }
@@ -119,26 +147,21 @@ impl<R: Read> Iterator for AdpcmDecoder<R> {
         if self.sample_num == 0 {
             // The initial sample values are NOT byte-aligned.
             for channel in &mut self.channels {
-                channel.sample = self.inner.read_signed::<16, i16>().ok()?;
-                channel.step_index = self.inner.read::<6, u16>().ok()? as i16;
+                channel.sample = self.inner.read(16)? as i16;
+                channel.step_index = self.inner.read(6)? as i16;
             }
         }
 
         self.sample_num = (self.sample_num + 1) % 4095;
 
         for channel in &mut self.channels {
-            let step = STEP_TABLE[channel.step_index as usize];
-
             // `data` is sign-magnitude, NOT two's complement.
-            let data = self
-                .inner
-                .read_var::<u32>(self.bits_per_sample as u32)
-                .ok()?;
+            let data = self.inner.read(self.bits_per_sample as u32)?;
             let sign_mask = 1 << (self.bits_per_sample - 1);
             let magnitude = data & !sign_mask;
 
-            // (data + 0.5) * step / 2^(bits_per_sample - 2)
-            let delta = (self.decoder)(step, magnitude);
+            let delta = DELTA_TABLE[self.bits_per_sample - 2][channel.step_index as usize]
+                [magnitude as usize];
 
             channel.sample = if (data & sign_mask) != 0 {
                 (channel.sample as i32 - delta as i32).max(i16::MIN.into())
@@ -172,10 +195,11 @@ impl<R: AsRef<[u8]> + Default + Send + Sync> SeekableDecoder for AdpcmDecoder<Cu
     #[inline]
     fn reset(&mut self) {
         // TODO: This is funky.
-        // I want to reset the `BitStream` and `Cursor` to their initial positions,
+        // I want to reset the bit reader and `Cursor` to their initial positions,
         // but have to work around the borrowing rules of Rust.
-        let bit_stream = std::mem::replace(&mut self.inner, BitReader::new(Default::default()));
-        let mut cursor = bit_stream.into_reader();
+        let bit_stream =
+            std::mem::replace(&mut self.inner, ChunkedBitReader::new(Default::default()));
+        let mut cursor = bit_stream.into_inner();
         cursor.set_position(0);
         *self = AdpcmDecoder::new(cursor, self.num_channels() == 2, self.sample_rate())
             .expect("Existing valid decoder should be valid when recreated");
@@ -241,6 +265,112 @@ impl Iterator for AdpcmSubstreamDecoder {
         } else {
             // No more SoundStreamBlock tags.
             None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Dribble<'a>(&'a [u8], usize);
+
+    impl Read for Dribble<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.1 = self.1 % 5 + 1;
+            let max = self.1.min(buf.len());
+            self.0.read(&mut buf[..max])
+        }
+    }
+
+    fn noise(len: usize, bits_per_sample: u8) -> Vec<u8> {
+        let mut state = 0x2545_f491_u32;
+        let mut data: Vec<u8> = (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state >> 11) as u8
+            })
+            .collect();
+        data[0] = data[0] & 0x3f | (bits_per_sample - 2) << 6;
+        data
+    }
+
+    fn take_bits(data: &[u8], pos: &mut usize, count: usize) -> Option<i32> {
+        if *pos + count > data.len() * 8 {
+            return None;
+        }
+        let mut value = 0;
+        for i in *pos..*pos + count {
+            value = value << 1 | i32::from(data[i / 8] >> (7 - i % 8) & 1);
+        }
+        *pos += count;
+        Some(value)
+    }
+
+    fn reference_frame(
+        data: &[u8],
+        pos: &mut usize,
+        bits: usize,
+        first: bool,
+        state: &mut [(i32, i32)],
+    ) -> Option<[i16; 2]> {
+        if first {
+            for (sample, index) in state.iter_mut() {
+                *sample = i32::from(take_bits(data, pos, 16)? as i16);
+                *index = take_bits(data, pos, 6)?;
+            }
+        }
+        for (sample, index) in state.iter_mut() {
+            let code = take_bits(data, pos, bits)?;
+            let magnitude = code & ((1 << (bits - 1)) - 1);
+            let step = i32::from(STEP_TABLE[*index as usize]);
+            let mut delta = step >> (bits - 1);
+            for bit in 0..bits - 1 {
+                if magnitude >> bit & 1 != 0 {
+                    delta += step >> (bits - 2 - bit);
+                }
+            }
+            if code >> (bits - 1) != 0 {
+                delta = -delta;
+            }
+            *sample = (*sample + delta).clamp(i16::MIN.into(), i16::MAX.into());
+            *index = (*index + i32::from(INDEX_TABLE[bits - 2][magnitude as usize])).clamp(0, 88);
+        }
+        Some([state[0].0 as i16, state[state.len() - 1].0 as i16])
+    }
+
+    fn reference(data: &[u8], bits: usize, channels: usize) -> Vec<[i16; 2]> {
+        let mut pos = 2;
+        let mut state = vec![(0, 0); channels];
+        let mut frames = Vec::new();
+        while let Some(frame) =
+            reference_frame(data, &mut pos, bits, frames.len() % 4095 == 0, &mut state)
+        {
+            frames.push(frame);
+        }
+        frames
+    }
+
+    #[test]
+    fn matches_reference() {
+        for bits in 2..=5 {
+            for is_stereo in [false, true] {
+                for len in [1, 4, 63, 64, 65, 7001] {
+                    let data = noise(len, bits);
+                    let expected = reference(&data, bits.into(), 1 + usize::from(is_stereo));
+
+                    let mut decoder =
+                        AdpcmDecoder::new(Cursor::new(&data[..]), is_stereo, 22050).unwrap();
+                    assert_eq!(decoder.by_ref().collect::<Vec<_>>(), expected);
+                    decoder.reset();
+                    assert_eq!(decoder.collect::<Vec<_>>(), expected);
+
+                    let dribble = AdpcmDecoder::new(Dribble(&data, 0), is_stereo, 22050).unwrap();
+                    assert_eq!(dribble.collect::<Vec<_>>(), expected);
+                }
+            }
         }
     }
 }

@@ -14,7 +14,6 @@ workspace = true
 [dependencies]
 async-channel = { workspace = true }
 bitflags = { workspace = true }
-bitstream-io = { workspace = true }
 bytemuck = { workspace = true, features = ["derive"] }
 byteorder = { workspace = true }
 chardetng = "1.0.0"
