@@ -7,7 +7,8 @@ use crate::avm1::{
 use crate::avm2::StageObject as Avm2StageObject;
 use crate::context::{RenderContext, UpdateContext};
 use crate::display_object::{
-    Avm1TextFieldBinding, BoundsMode, DisplayObjectBase, RenderOptions, TDisplayObject,
+    Avm1TextFieldBinding, BoundsMode, DisplayObject, DisplayObjectBase, RenderOptions,
+    TDisplayObject, is_fully_transparent,
 };
 use crate::streams::NetStream;
 use crate::tag_utils::{SwfMovie, SwfSlice};
@@ -18,16 +19,20 @@ use gc_arena::lock::{Lock, RefLock};
 use gc_arena::{Collect, Gc, Mutation};
 use ruffle_common::utils::HasPrefixField;
 use ruffle_macros::istr;
+use ruffle_render::backend::RenderBackend;
 use ruffle_render::bitmap::{BitmapInfo, PixelSnapping};
 use ruffle_render::commands::CommandHandler;
 use ruffle_render::matrix::Matrix;
 use ruffle_render::quality::StageQuality;
 use ruffle_video::VideoStreamHandle;
+use ruffle_video::backend::VideoBackend;
 use ruffle_video::error::Error;
 use ruffle_video::frame::EncodedFrame;
 use std::cell::{Cell, Ref, RefCell, RefMut};
 use std::collections::{BTreeMap, BTreeSet};
-use swf::{CharacterId, DefineVideoStream, Rectangle, Twips, VideoCodec, VideoFrame};
+use swf::{
+    CharacterId, ColorTransform, DefineVideoStream, Rectangle, Twips, VideoCodec, VideoFrame,
+};
 
 /// A Video display object is a high-level interface to a video player.
 ///
@@ -78,6 +83,8 @@ pub struct VideoData<'gc> {
     ///
     /// NOTE: This is only used for SWF-source video streams.
     decoded_frame: RefCell<Option<(u32, BitmapInfo)>>,
+
+    pending_frame: Cell<Option<u32>>,
 
     /// The self bounds for this movie.
     size: Cell<(i32, i32)>,
@@ -157,6 +164,7 @@ impl<'gc> Video<'gc> {
                 movie,
                 size: Cell::new(size),
                 decoded_frame: RefCell::new(None),
+                pending_frame: Cell::new(None),
             },
         ))
     }
@@ -180,6 +188,7 @@ impl<'gc> Video<'gc> {
                 movie,
                 size: Cell::new((width, height)),
                 decoded_frame: RefCell::new(None),
+                pending_frame: Cell::new(None),
             },
         ))
     }
@@ -204,7 +213,8 @@ impl<'gc> Video<'gc> {
 
     /// The size of the most recently decoded frame, or `(0, 0)` if no frame
     /// has been decoded yet.
-    pub fn decoded_size(self) -> (u32, u32) {
+    pub fn decoded_size(self, context: &mut UpdateContext<'gc>) -> (u32, u32) {
+        self.decode_pending_frame(context.video, context.renderer);
         let bitmap = match self.0.source.get() {
             VideoSource::Swf(_) => self
                 .0
@@ -280,8 +290,53 @@ impl<'gc> Video<'gc> {
 
         let last_frame = self.0.decoded_frame.borrow().as_ref().map(|(lf, _)| *lf);
 
+        if self.0.pending_frame.get().or(last_frame) == Some(frame_id) {
+            return;
+        }
+
+        if self.is_hidden() {
+            self.0.pending_frame.set(Some(frame_id));
+            self.invalidate_cached_bitmap();
+            *context.needs_render = true;
+            return;
+        }
+
+        self.0.pending_frame.set(None);
+        if self.decode_up_to(context.video, context.renderer, frame_id) {
+            self.invalidate_cached_bitmap();
+            *context.needs_render = true;
+        }
+    }
+
+    fn is_hidden(self) -> bool {
+        let mut color_transform = ColorTransform::IDENTITY;
+        let mut node: Option<DisplayObject<'gc>> = Some(self.into());
+        while let Some(object) = node {
+            if !object.visible() {
+                return true;
+            }
+            color_transform = object.base().color_transform() * color_transform;
+            node = object.parent();
+        }
+        is_fully_transparent(&color_transform)
+    }
+
+    fn decode_pending_frame(self, video: &mut dyn VideoBackend, renderer: &mut dyn RenderBackend) {
+        if let Some(frame_id) = self.0.pending_frame.take() {
+            self.decode_up_to(video, renderer, frame_id);
+        }
+    }
+
+    fn decode_up_to(
+        self,
+        video: &mut dyn VideoBackend,
+        renderer: &mut dyn RenderBackend,
+        frame_id: u32,
+    ) -> bool {
+        let last_frame = self.0.decoded_frame.borrow().as_ref().map(|(lf, _)| *lf);
+
         if last_frame == Some(frame_id) {
-            return; // we are already there, no-op
+            return false;
         }
 
         let is_ordered_seek = frame_id == 0 || Some(frame_id) == last_frame.map(|lf| lf + 1);
@@ -316,9 +371,11 @@ impl<'gc> Video<'gc> {
             }
         };
 
+        let mut decoded = false;
         for fr in sweep_from..=frame_id {
-            self.seek_internal(context, fr)
+            decoded |= self.seek_internal(video, renderer, fr);
         }
+        decoded
     }
 
     /// Decode a single frame of video.
@@ -326,10 +383,15 @@ impl<'gc> Video<'gc> {
     /// This function makes no attempt to ensure that the proposed seek is
     /// valid, hence the fact that it's not `pub`. To do a seek that accounts
     /// for keyframes, see `Video.seek`.
-    fn seek_internal(self, context: &mut UpdateContext<'gc>, frame_id: u32) {
+    fn seek_internal(
+        self,
+        video: &mut dyn VideoBackend,
+        renderer: &mut dyn RenderBackend,
+        frame_id: u32,
+    ) -> bool {
         let VideoStream::Instantiated(stream) = self.0.stream.get() else {
             tracing::error!("Attempted to seek uninstantiated video stream.");
-            return;
+            return false;
         };
 
         let res = match self.0.source.get() {
@@ -340,9 +402,7 @@ impl<'gc> Video<'gc> {
                         data: &self.0.movie.data()[*slice_start..*slice_end],
                         frame_id,
                     };
-                    context
-                        .video
-                        .decode_video_stream_frame(stream, encframe, context.renderer)
+                    video.decode_video_stream_frame(stream, encframe, renderer)
                 }
                 None => {
                     if let Some((_old_id, old_frame)) = self.0.decoded_frame.borrow().clone() {
@@ -352,17 +412,19 @@ impl<'gc> Video<'gc> {
                     }
                 }
             },
-            VideoSource::NetStream { .. } => return,
-            VideoSource::Unconnected { .. } => return,
+            VideoSource::NetStream { .. } => return false,
+            VideoSource::Unconnected { .. } => return false,
         };
 
         match res {
             Ok(bitmap) => {
                 self.0.decoded_frame.replace(Some((frame_id, bitmap)));
-                self.invalidate_cached_bitmap();
-                *context.needs_render = true;
+                true
             }
-            Err(e) => tracing::error!("Got error when seeking to video frame {}: {}", frame_id, e),
+            Err(e) => {
+                tracing::error!("Got error when seeking to video frame {}: {}", frame_id, e);
+                false
+            }
         }
     }
 }
@@ -536,6 +598,9 @@ impl<'gc> TDisplayObject<'gc> for Video<'gc> {
         }
 
         let mut transform = context.transform_stack.transform();
+        if !is_fully_transparent(&transform.color_transform) {
+            self.decode_pending_frame(context.video, context.renderer);
+        }
         let bounds = self.self_bounds(BoundsMode::Engine);
 
         // TODO: smoothing flag should be a video property
@@ -581,7 +646,7 @@ impl<'gc> TDisplayObject<'gc> for Video<'gc> {
                 PixelSnapping::Never,
                 region,
             );
-        } else if codec != Some(VideoCodec::None) {
+        } else if codec != Some(VideoCodec::None) && self.0.pending_frame.get().is_none() {
             tracing::warn!("Video has no decoded frame to render.");
         }
 

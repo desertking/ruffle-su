@@ -1,0 +1,30 @@
+num_ticks = 16
+
+[image_comparisons."output.06"]
+trigger = 6
+tolerance = 1
+
+[image_comparisons."output.08"]
+trigger = 8
+tolerance = 1
+
+[image_comparisons."output.12"]
+trigger = 12
+tolerance = 1
+
+[image_comparisons."output.13"]
+trigger = 13
+tolerance = 1
+
+[image_comparisons."output.16"]
+trigger = 16
+tolerance = 1
+
+[player_options]
+with_renderer = { optional = false, quality = "low" }
+with_video = true
+
+[[compilers]]
+type = "Swfasm"
+source = "test.swfasm"
+target = "test.swf"
