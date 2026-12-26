@@ -19,6 +19,28 @@ pub fn preprocess_peephole(ops: &[Cell<Op<'_>>]) {
     }
 }
 
+pub fn unused_function_removal_peephole(ops: &[Cell<Op<'_>>], jump_targets: &HashSet<usize>) {
+    let mut last_function: Option<&Cell<Op<'_>>> = None;
+
+    for (i, current_op) in ops.iter().enumerate() {
+        if jump_targets.contains(&i) {
+            last_function = None;
+        }
+
+        match current_op.get() {
+            Op::NewFunction { .. } => last_function = Some(current_op),
+            Op::Pop => {
+                if let Some(function) = last_function.take() {
+                    function.set(Op::Nop);
+                    current_op.set(Op::Nop);
+                }
+            }
+            op if op.is_nop() => {}
+            _ => last_function = None,
+        }
+    }
+}
+
 /// A peephole optimizer to run after type-aware optimizations. This should be
 /// called on the entire code slice.
 ///

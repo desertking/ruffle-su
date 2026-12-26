@@ -1,0 +1,8 @@
+plain: 6
+captured: 15
+branch: yes no
+inWith: inner
+inLoop: 10
+inTry: right
+effects: 3 3
+nested: xyz

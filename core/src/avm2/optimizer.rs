@@ -45,6 +45,7 @@ pub fn optimize<'gc>(
         sets_local_0,
     )?;
 
+    peephole::unused_function_removal_peephole(code_slice, &jump_targets);
     peephole::push_scope_removal_peephole(code_slice);
     peephole::postprocess_peephole(code_slice, &jump_targets);
 
