@@ -19,6 +19,7 @@ pub struct Shaders {
     pub blend_shaders: EnumMap<ComplexBlend, wgpu::ShaderModule>,
     pub color_matrix_filter: wgpu::ShaderModule,
     pub blur_filter: wgpu::ShaderModule,
+    pub blur_merged_filter: wgpu::ShaderModule,
     pub glow_filter: wgpu::ShaderModule,
     pub bevel_filter: wgpu::ShaderModule,
     pub displacement_map_filter: wgpu::ShaderModule,
@@ -54,6 +55,11 @@ impl Shaders {
             device,
             "filter/blur.wgsl",
             include_str!("../shaders/filter/blur.wgsl"),
+        );
+        let blur_merged_filter = make_filter_shader(
+            device,
+            "filter/blur_merged.wgsl",
+            include_str!("../shaders/filter/blur_merged.wgsl"),
         );
         let glow_filter = make_filter_shader(
             device,
@@ -104,6 +110,7 @@ impl Shaders {
             blend_shaders,
             color_matrix_filter,
             blur_filter,
+            blur_merged_filter,
             glow_filter,
             bevel_filter,
             displacement_map_filter,

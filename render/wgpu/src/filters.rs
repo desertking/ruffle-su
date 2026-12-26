@@ -29,6 +29,7 @@ pub struct FilterSource<'a> {
     pub texture: &'a wgpu::Texture,
     pub point: (u32, u32),
     pub size: (u32, u32),
+    pub approximate_blur: bool,
 }
 
 impl<'a> FilterSource<'a> {
@@ -37,6 +38,7 @@ impl<'a> FilterSource<'a> {
             texture,
             point: (0, 0),
             size: (texture.width(), texture.height()),
+            approximate_blur: false,
         }
     }
 
@@ -231,6 +233,7 @@ impl Filters {
                 staging_belt,
                 &source,
                 &filter,
+                source.approximate_blur,
             ),
             Filter::ShaderFilter(shader) => Some(descriptors.filters.shader.apply(
                 descriptors,

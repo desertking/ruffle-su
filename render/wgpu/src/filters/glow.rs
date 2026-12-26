@@ -1,7 +1,7 @@
 use crate::backend::RenderTargetMode;
 use crate::buffer_pool::TexturePool;
 use crate::descriptors::Descriptors;
-use crate::filters::blur::BlurFilter;
+use crate::filters::blur::{BlurFilter, MAX_APPROXIMATE_STRENGTH};
 use crate::filters::{
     FilterSource, FilterVertexWithBlur, VERTEX_BUFFERS_DESCRIPTION_FILTERS_WITH_BLUR,
 };
@@ -172,6 +172,7 @@ impl GlowFilter {
             staging_belt,
             source,
             &filter.inner_blur_filter(),
+            source.approximate_blur && filter.strength.to_f32() <= MAX_APPROXIMATE_STRENGTH,
         );
         let blurred_texture = if let Some(blurred) = &blurred {
             blurred.ensure_cleared(draw_encoder);

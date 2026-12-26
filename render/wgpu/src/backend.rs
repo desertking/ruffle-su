@@ -670,7 +670,10 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                         &mut scope.scope(filter.name()),
                         &mut self.offscreen_texture_pool,
                         &mut self.active_frame.staging_belt,
-                        FilterSource::for_entire_texture(target.color_texture()),
+                        FilterSource {
+                            approximate_blur: true,
+                            ..FilterSource::for_entire_texture(target.color_texture())
+                        },
                         filter,
                     );
                 }
@@ -1240,6 +1243,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
                 texture: &source_texture.texture,
                 point: source_point,
                 size: source_size,
+                approximate_blur: false,
             },
             filter,
         );
