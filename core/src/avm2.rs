@@ -67,6 +67,7 @@ pub mod script;
 #[cfg(feature = "known_stubs")]
 pub mod specification;
 mod stack;
+mod starling;
 mod stubs;
 mod traits;
 mod value;

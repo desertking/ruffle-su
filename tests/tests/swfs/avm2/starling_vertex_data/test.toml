@@ -1,0 +1,7 @@
+num_ticks = 1
+
+[[compilers]]
+type = "Asc"
+class = "Test"
+scripts = ["starling/utils/VertexData.as", "Doubled.as", "Test.as"]
+swf_version = 30

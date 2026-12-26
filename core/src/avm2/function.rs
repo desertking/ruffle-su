@@ -4,6 +4,7 @@ use crate::avm2::error::{Error, make_error_1001};
 use crate::avm2::method::{Method, MethodKind, ParamConfig};
 use crate::avm2::object::{ClassObject, FunctionObject};
 use crate::avm2::scope::ScopeChain;
+use crate::avm2::starling;
 use crate::avm2::traits::TraitKind;
 use crate::avm2::value::Value;
 use crate::string::WString;
@@ -310,6 +311,10 @@ pub fn exec<'gc>(
         MethodKind::Bytecode { .. } => {
             if method.body().is_none() {
                 return Err(make_error_1001(activation, method));
+            }
+
+            if starling::try_exec(method, receiver, user_arguments, activation) {
+                return Ok(Value::Undefined);
             }
 
             // We must initialize the stack frame here so the lifetime works out

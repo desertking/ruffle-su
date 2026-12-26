@@ -9,6 +9,7 @@ use crate::avm2::error::{
 use crate::avm2::function::FunctionArgs;
 use crate::avm2::object::{ClassObject, FunctionObject};
 use crate::avm2::script::TranslationUnit;
+use crate::avm2::starling::StarlingMethod;
 use crate::avm2::value::{Value, ValueKey, abc_default_value};
 use crate::avm2::verify::VerifiedMethodInfo;
 use crate::string::AvmString;
@@ -17,7 +18,7 @@ use gc_arena::barrier::{Write, unlock};
 use gc_arena::lock::{OnceLock, RefLock};
 use gc_arena::{Collect, Gc, Mutation};
 use std::borrow::Cow;
-use std::cell::RefMut;
+use std::cell::{Cell, RefMut};
 use std::collections::HashMap;
 use std::rc::Rc;
 use swf::avm2::types::{
@@ -146,6 +147,9 @@ struct MethodData<'gc> {
     /// This is true when the method is a free-standing function and none of the
     /// declared arguments have a type or a default value.
     is_unchecked: bool,
+
+    #[collect(require_static)]
+    starling: Cell<StarlingMethod>,
 }
 
 impl PartialEq for Method<'_> {
@@ -241,6 +245,7 @@ impl<'gc> Method<'gc> {
                 bound_methods: RefLock::new(HashMap::new()),
                 is_function,
                 is_unchecked: is_function && all_params_unchecked,
+                starling: Cell::default(),
             },
         )))
     }
@@ -253,6 +258,10 @@ impl<'gc> Method<'gc> {
     /// Get the underlying translation unit this method was defined in.
     pub fn translation_unit(self) -> TranslationUnit<'gc> {
         self.0.txunit
+    }
+
+    pub fn starling(&self) -> &Cell<StarlingMethod> {
+        &self.0.starling
     }
 
     pub fn abc_method_index(self) -> u32 {

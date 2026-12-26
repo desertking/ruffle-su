@@ -369,6 +369,10 @@ impl<'gc> VectorStorage<'gc> {
         Ok(self.storage.splice(range, replace_with).collect())
     }
 
+    pub fn storage_slice_mut(&mut self) -> &mut [Value<'gc>] {
+        &mut self.storage
+    }
+
     pub fn storage(&self) -> &Vec<Value<'gc>> {
         &self.storage
     }
