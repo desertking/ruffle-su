@@ -255,40 +255,47 @@ pub struct CpuBitmap<'a> {
     pub rgba: &'a [u8],
 }
 
-impl CpuBitmap<'_> {
-    fn texel(&self, x: i32, y: i32) -> [f32; 4] {
-        let x = x.clamp(0, self.width as i32 - 1) as usize;
-        let y = y.clamp(0, self.height as i32 - 1) as usize;
-        let i = (y * self.width as usize + x) * 4;
-        [
-            self.rgba[i] as f32 / 255.0,
-            self.rgba[i + 1] as f32 / 255.0,
-            self.rgba[i + 2] as f32 / 255.0,
-            self.rgba[i + 3] as f32 / 255.0,
-        ]
-    }
+#[inline(always)]
+fn unpack(texel: u32) -> [f32; 4] {
+    texel.to_le_bytes().map(|value| value as f32 / 255.0)
+}
 
-    fn sample(&self, u: f32, v: f32, smoothing: bool) -> [f32; 4] {
+impl CpuBitmap<'_> {
+    #[inline(always)]
+    fn sample(&self, u: f32, v: f32, smoothing: bool) -> Option<[f32; 4]> {
+        let texels = self.rgba.as_chunks::<4>().0;
+        let right = self.width as i32 - 1;
+        let bottom = self.height as i32 - 1;
+        let texel = |x: i32, y: i32| {
+            let x = x.max(0).min(right) as usize;
+            let y = y.max(0).min(bottom) as usize;
+            u32::from_le_bytes(texels[y * self.width as usize + x])
+        };
         if !smoothing {
-            return self.texel(u.floor() as i32, v.floor() as i32);
+            let texel = texel(u.floor() as i32, v.floor() as i32);
+            return (texel != 0).then(|| unpack(texel));
         }
         let (u, v) = (u - 0.5, v - 0.5);
         let (x, y) = (u.floor(), v.floor());
         let (wx, wy) = (u - x, v - y);
         let (x, y) = (x as i32, y as i32);
-        let texels = [
-            self.texel(x, y),
-            self.texel(x + 1, y),
-            self.texel(x, y + 1),
-            self.texel(x + 1, y + 1),
+        let corners = [
+            texel(x, y),
+            texel(x.saturating_add(1), y),
+            texel(x, y.saturating_add(1)),
+            texel(x.saturating_add(1), y.saturating_add(1)),
         ];
+        if corners == [corners[0]; 4] {
+            return (corners[0] != 0).then(|| unpack(corners[0]));
+        }
+        let corners = corners.map(unpack);
         let mut out = [0.0f32; 4];
         for (c, value) in out.iter_mut().enumerate() {
-            let top = texels[0][c] + (texels[1][c] - texels[0][c]) * wx;
-            let bottom = texels[2][c] + (texels[3][c] - texels[2][c]) * wx;
+            let top = corners[0][c] + (corners[1][c] - corners[0][c]) * wx;
+            let bottom = corners[2][c] + (corners[3][c] - corners[2][c]) * wx;
             *value = top + (bottom - top) * wy;
         }
-        out
+        Some(out)
     }
 }
 
@@ -561,6 +568,7 @@ fn quad(width: f32, height: f32) -> [[f32; 2]; 4] {
     [[0.0, 0.0], [width, 0.0], [width, height], [0.0, height]]
 }
 
+#[inline(always)]
 fn transform_color(color: [f32; 4], mult: &[f32; 4], add: &[f32; 4]) -> [f32; 4] {
     let alpha = color[3];
     if alpha <= 0.0 {
@@ -664,6 +672,128 @@ impl Source {
     }
 }
 
+#[inline(always)]
+fn blend(color: [f32; 4], dst: u32) -> u32 {
+    if color[3] >= 1.0 {
+        return u32::from_le_bytes(color.map(to_unorm));
+    }
+    let inverse = 1.0 - color[3];
+    let d = dst.to_le_bytes();
+    let mut out = [0u8; 4];
+    for c in 0..4 {
+        out[c] = (color[c] * 255.0 + 0.5 + d[c] as f32 * inverse).clamp(0.0, 255.0) as u8;
+    }
+    u32::from_le_bytes(out)
+}
+
+struct Canvas<'a> {
+    pixels: &'a mut [[u8; 4]],
+    width: usize,
+    origin: (i64, i64),
+    region_width: usize,
+    count: usize,
+    split: Vec<u32>,
+    samples: Vec<u32>,
+    owners: Vec<usize>,
+}
+
+impl Canvas<'_> {
+    fn split_row(&self, py: i64) -> usize {
+        (py - self.origin.1) as usize * self.region_width
+    }
+
+    fn cover(&mut self, px: i64, py: i64, mask: u32, full: bool, source: &mut Source) {
+        let index = py as usize * self.width + px as usize;
+        let slot = self.split_row(py) + (px - self.origin.0) as usize;
+        if self.split[slot] == 0 {
+            let pixel = &mut self.pixels[index];
+            let before = u32::from_le_bytes(*pixel);
+            let after = source.over(before);
+            if full || before == after {
+                *pixel = after.to_le_bytes();
+                return;
+            }
+            self.owners.push(index);
+            self.split[slot] = self.owners.len() as u32;
+            self.samples
+                .extend((0..self.count).map(|s| if mask & (1 << s) != 0 { after } else { before }));
+            return;
+        }
+        let start = (self.split[slot] as usize - 1) * self.count;
+        for (s, sample) in self.samples[start..start + self.count]
+            .iter_mut()
+            .enumerate()
+        {
+            if mask & (1 << s) != 0 {
+                *sample = source.over(*sample);
+            }
+        }
+    }
+
+    fn resolve(&mut self) {
+        let half = (self.count / 2) as u32;
+        for (&index, samples) in self
+            .owners
+            .iter()
+            .zip(self.samples.chunks_exact(self.count))
+        {
+            let mut sum = [0u32; 4];
+            for sample in samples {
+                for (c, value) in sample.to_le_bytes().iter().enumerate() {
+                    sum[c] += *value as u32;
+                }
+            }
+            self.pixels[index] = sum.map(|value| ((value + half) / self.count as u32) as u8);
+        }
+    }
+}
+
+struct BitmapSpan<'a> {
+    bitmap: CpuBitmap<'a>,
+    map: [f32; 6],
+    tint: Option<([f32; 4], [f32; 4])>,
+}
+
+impl BitmapSpan<'_> {
+    #[inline(always)]
+    fn color<const SMOOTHING: bool>(&self, px: i64, cy: f32) -> Option<[f32; 4]> {
+        let cx = px as f32 + 0.5;
+        let map = &self.map;
+        let u = map[0] * cx + map[1] * cy + map[2];
+        let v = map[3] * cx + map[4] * cy + map[5];
+        let color = self.bitmap.sample(u, v, SMOOTHING)?;
+        Some(match &self.tint {
+            Some((mult, add)) => transform_color(color, mult, add),
+            None => color,
+        })
+    }
+
+    fn fill<const SMOOTHING: bool>(
+        &self,
+        canvas: &mut Canvas<'_>,
+        py: i64,
+        lo: i64,
+        hi: i64,
+        full_mask: u32,
+    ) {
+        let cy = py as f32 + 0.5;
+        let row = py as usize * canvas.width;
+        let split_row = canvas.split_row(py);
+        let columns = (lo - canvas.origin.0) as usize..(hi + 1 - canvas.origin.0) as usize;
+        for (offset, px) in columns.zip(lo..) {
+            let Some(color) = self.color::<SMOOTHING>(px, cy) else {
+                continue;
+            };
+            if canvas.split[split_row + offset] == 0 {
+                let pixel = &mut canvas.pixels[row + px as usize];
+                *pixel = blend(color, u32::from_le_bytes(*pixel)).to_le_bytes();
+            } else {
+                canvas.cover(px, py, full_mask, true, &mut Source::new(color));
+            }
+        }
+    }
+}
+
 #[inline]
 fn ceil_div(n: i64, d: i64) -> i64 {
     n.div_euclid(d) + i64::from(n.rem_euclid(d) != 0)
@@ -733,30 +863,42 @@ pub fn rasterize(
 
     let count = samples.len();
     let full_mask = (1u32 << count) - 1;
-    let mut buffer = vec![0u32; region_width * region_height * count];
-    for row in 0..region_height {
-        let source_start = ((y0 as usize + row) * width as usize + x0 as usize) * 4;
-        let source = &pixels[source_start..source_start + region_width * 4];
-        let target = &mut buffer[row * region_width * count..(row + 1) * region_width * count];
-        for (pixel, samples) in source
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(target.chunks_exact_mut(count))
-        {
-            samples.fill(u32::from_le_bytes(*pixel));
-        }
-    }
+    let mut canvas = Canvas {
+        pixels: pixels.as_chunks_mut::<4>().0,
+        width: width as usize,
+        origin: (x0, y0),
+        region_width,
+        count,
+        split: vec![0; region_width * region_height],
+        samples: Vec::new(),
+        owners: Vec::new(),
+    };
 
     let mut stencil_buffer = if prepared.iter().all(|draw| draw.stencil == Stencil::Ignore) {
         Vec::new()
     } else {
-        vec![0u8; buffer.len()]
+        vec![0u8; region_width * region_height * count]
     };
 
     let one = 1i64 << shift;
     let mut sample_offsets = [[0i64; 3]; 16];
     for prepared in &prepared {
+        let span = match &prepared.paint {
+            PreparedPaint::Bitmap {
+                bitmap,
+                map,
+                smoothing,
+                tinted,
+            } => Some((
+                BitmapSpan {
+                    bitmap: *bitmap,
+                    map: *map,
+                    tint: tinted.then_some((prepared.mult, prepared.add)),
+                },
+                *smoothing,
+            )),
+            _ => None,
+        };
         for triangle in prepared.indices.as_chunks::<3>().0 {
             let mut i = triangle.map(|index| index as usize);
             let mut p = i.map(|index| prepared.points[index]);
@@ -849,7 +991,23 @@ pub fn rasterize(
                     continue;
                 }
                 let row_start = ((py - y0) as usize) * region_width;
-                for px in lo..=hi {
+                let mut next = lo;
+                while next <= hi {
+                    let px = next;
+                    if px == inner_lo
+                        && px <= inner_hi
+                        && prepared.stencil == Stencil::Ignore
+                        && let Some((span, smoothing)) = &span
+                    {
+                        if *smoothing {
+                            span.fill::<true>(&mut canvas, py, px, inner_hi, full_mask);
+                        } else {
+                            span.fill::<false>(&mut canvas, py, px, inner_hi, full_mask);
+                        }
+                        next = inner_hi + 1;
+                        continue;
+                    }
+                    next += 1;
                     let mut mask = if px >= inner_lo && px <= inner_hi {
                         full_mask
                     } else {
@@ -922,19 +1080,15 @@ pub fn rasterize(
                                     let v = map[3] * cx + map[4] * cy + map[5];
                                     gradient.color(u, v, &prepared.mult, &prepared.add)
                                 }
-                                PreparedPaint::Bitmap {
-                                    bitmap,
-                                    map,
-                                    smoothing,
-                                    tinted,
-                                } => {
-                                    let u = map[0] * cx + map[1] * cy + map[2];
-                                    let v = map[3] * cx + map[4] * cy + map[5];
-                                    let color = bitmap.sample(u, v, *smoothing);
-                                    if *tinted {
-                                        transform_color(color, &prepared.mult, &prepared.add)
-                                    } else {
-                                        color
+                                PreparedPaint::Bitmap { .. } => {
+                                    let color = match &span {
+                                        Some((span, true)) => span.color::<true>(px, cy),
+                                        Some((span, false)) => span.color::<false>(px, cy),
+                                        None => None,
+                                    };
+                                    match color {
+                                        Some(color) => color,
+                                        None => continue,
                                     }
                                 }
                             };
@@ -943,50 +1097,12 @@ pub fn rasterize(
                         }
                     };
 
-                    let pixel = &mut buffer[base..base + count];
-                    if mask == full_mask {
-                        let first = pixel[0];
-                        if pixel.iter().all(|&sample| sample == first) {
-                            pixel.fill(source.over(first));
-                            continue;
-                        }
-                    }
-                    let mut bits = mask;
-                    while bits != 0 {
-                        let s = bits.trailing_zeros() as usize;
-                        bits &= bits - 1;
-                        pixel[s] = source.over(pixel[s]);
-                    }
+                    canvas.cover(px, py, mask, mask == full_mask, source);
                 }
             }
         }
     }
-
-    let half = (count / 2) as u32;
-    for row in 0..region_height {
-        let target_start = ((y0 as usize + row) * width as usize + x0 as usize) * 4;
-        let target = &mut pixels[target_start..target_start + region_width * 4];
-        let source = &buffer[row * region_width * count..(row + 1) * region_width * count];
-        for (pixel, samples) in target
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(source.chunks_exact(count))
-        {
-            let first = samples[0];
-            if samples.iter().all(|&sample| sample == first) {
-                *pixel = first.to_le_bytes();
-                continue;
-            }
-            let mut sum = [0u32; 4];
-            for sample in samples {
-                for (c, value) in sample.to_le_bytes().iter().enumerate() {
-                    sum[c] += *value as u32;
-                }
-            }
-            *pixel = sum.map(|value| ((value + half) / count as u32) as u8);
-        }
-    }
+    canvas.resolve();
 
     Some(PixelRegion::for_region(
         x0 as u32,
@@ -1186,5 +1302,138 @@ mod tests {
             .is_none()
         );
         assert!(pixels.iter().all(|&value| value == 7));
+    }
+
+    struct Random(u32);
+
+    impl Random {
+        fn next(&mut self) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 17;
+            self.0 ^= self.0 << 5;
+            self.0
+        }
+
+        fn range(&mut self, low: f32, high: f32) -> f32 {
+            low + (self.next() % 4096) as f32 / 4096.0 * (high - low)
+        }
+
+        fn image(&mut self, width: u32, height: u32) -> Vec<u8> {
+            let mut rgba = Vec::new();
+            for _ in 0..width * height {
+                let kind = self.next() % 4;
+                let value = self.next();
+                let alpha = match kind {
+                    0 => 0,
+                    1 => (value >> 24) as u8,
+                    _ => 255,
+                };
+                for shift in [0, 8, 16] {
+                    let channel = (value >> shift) as u8;
+                    rgba.push((channel as u32 * alpha as u32 / 255) as u8);
+                }
+                rgba.push(alpha);
+            }
+            rgba
+        }
+
+        fn transform(&mut self) -> Transform {
+            let color_transform = match self.next() % 3 {
+                0 => swf::ColorTransform::default(),
+                1 => swf::ColorTransform {
+                    a_multiply: swf::Fixed8::from_f32(self.range(0.0, 1.0)),
+                    ..Default::default()
+                },
+                _ => swf::ColorTransform {
+                    r_multiply: swf::Fixed8::from_f32(self.range(0.0, 2.0)),
+                    g_add: (self.next() % 200) as i16 - 100,
+                    a_add: (self.next() % 100) as i16 - 50,
+                    ..Default::default()
+                },
+            };
+            Transform {
+                matrix: Matrix {
+                    a: self.range(-2.0, 2.0),
+                    b: self.range(-1.0, 1.0),
+                    c: self.range(-1.0, 1.0),
+                    d: self.range(-2.0, 2.0),
+                    tx: Twips::from_pixels(self.range(0.0, 40.0) as f64),
+                    ty: Twips::from_pixels(self.range(0.0, 40.0) as f64),
+                },
+                color_transform,
+                ..Default::default()
+            }
+        }
+    }
+
+    #[test]
+    fn random_scenes_keep_their_exact_pixels() {
+        let mut random = Random(0x1234_5678);
+        let mut hashes = Vec::new();
+        for sample_count in [1, 2, 4, 8, 16] {
+            let mut hash = 0xCBF2_9CE4_8422_2325u64;
+            for scene in 0..60 {
+                let image = random.image(17, 13);
+                let transforms: Vec<_> = (0..5).map(|_| random.transform()).collect();
+                let mesh = quad_mesh(
+                    random.range(-9.0, 0.0),
+                    random.range(-9.0, 0.0),
+                    random.range(1.0, 20.0),
+                    random.range(1.0, 20.0),
+                    Color::from_rgba(random.next()),
+                );
+                let bitmap = |transform, smoothing| CpuCommand::Bitmap {
+                    bitmap: CpuBitmap {
+                        width: 17,
+                        height: 13,
+                        rgba: &image,
+                    },
+                    transform,
+                    smoothing,
+                    pixel_snapping: PixelSnapping::Never,
+                };
+                let mut commands = vec![
+                    bitmap(&transforms[0], true),
+                    mesh_command(&mesh, &transforms[1]),
+                    bitmap(&transforms[2], false),
+                ];
+                if scene % 2 == 1 {
+                    commands.extend([
+                        CpuCommand::PushMask,
+                        mesh_command(&mesh, &transforms[3]),
+                        CpuCommand::ActivateMask,
+                        bitmap(&transforms[4], true),
+                        CpuCommand::DeactivateMask,
+                        mesh_command(&mesh, &transforms[3]),
+                        CpuCommand::PopMask,
+                    ]);
+                }
+                commands.push(bitmap(&transforms[1], true));
+                let mut pixels = random.image(48, 40);
+                rasterize(
+                    &mut pixels,
+                    48,
+                    40,
+                    sample_count,
+                    LARGE_CPU_RASTER_SAMPLES,
+                    &commands,
+                )
+                .expect("supported");
+                for byte in pixels {
+                    hash = (hash ^ byte as u64).wrapping_mul(0x0000_0100_0000_01B3);
+                }
+            }
+            hashes.push(hash);
+        }
+        assert_eq!(
+            hashes,
+            [
+                0xAE2F_8832_361B_1371,
+                0x7F56_953B_7543_6F9B,
+                0xAD5C_ACDE_62E2_8BAF,
+                0xA56E_E379_F19C_53C6,
+                0x7994_2536_1DBB_CE12,
+            ]
+        );
     }
 }
