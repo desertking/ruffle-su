@@ -315,6 +315,13 @@ enum RunState {
     Stepping,
 }
 
+const MAX_FRAMES_PER_TICK: u32 = 5;
+
+fn catch_up_frames(frame_time: f64, tick_time: f64, average_run_frame_time: f64) -> u32 {
+    let budget = frame_time.max(tick_time / 3.0);
+    ((budget / average_run_frame_time) as u32).clamp(1, MAX_FRAMES_PER_TICK)
+}
+
 pub struct Player {
     /// The version of the player we're emulating.
     ///
@@ -523,16 +530,17 @@ impl Player {
     /// takes more than 1/3 of frame_time, we shouldn't run it more than twice in a row.
     /// This logic is far from perfect, as it doesn't take into account
     /// that things like rendering also take time. But for now it's good enough.
-    fn max_frames_per_tick(&self) -> u32 {
-        const MAX_FRAMES_PER_TICK: u32 = 5;
-
+    fn max_frames_per_tick(&self, dt: FloatDuration) -> u32 {
         if self.recent_run_frame_timings.is_empty() {
-            5
+            MAX_FRAMES_PER_TICK
         } else {
-            let frame_time = self.frame_time(1000.0);
             let average_run_frame_time = self.recent_run_frame_timings.iter().sum::<f64>()
                 / self.recent_run_frame_timings.len() as f64;
-            ((frame_time / average_run_frame_time) as u32).clamp(1, MAX_FRAMES_PER_TICK)
+            catch_up_frames(
+                self.frame_time(1000.0),
+                dt.as_millis(),
+                average_run_frame_time,
+            )
         }
     }
 
@@ -575,7 +583,7 @@ impl Player {
             }
         };
 
-        let max_frames_per_tick = self.max_frames_per_tick();
+        let max_frames_per_tick = self.max_frames_per_tick(dt);
         let mut frame = 0;
 
         while frame < max_frames_per_tick
@@ -3447,5 +3455,19 @@ mod frame_pacing_tests {
                 .chunks(2)
                 .all(|pair| pair == [0, 1])
         );
+    }
+
+    #[test]
+    fn slow_rendering_allows_catching_up() {
+        assert_eq!(catch_up_frames(10.0, 16.7, 2.0), 5);
+        assert_eq!(catch_up_frames(10.0, 16.7, 6.0), 1);
+        assert_eq!(catch_up_frames(10.0, 60.0, 6.0), 3);
+        assert_eq!(catch_up_frames(10.0, 1000.0, 6.0), MAX_FRAMES_PER_TICK);
+    }
+
+    #[test]
+    fn slow_scripts_do_not_catch_up() {
+        assert_eq!(catch_up_frames(10.0, 30.0, 25.0), 1);
+        assert_eq!(catch_up_frames(40.0, 90.0, 80.0), 1);
     }
 }
