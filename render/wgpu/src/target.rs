@@ -278,6 +278,8 @@ impl TextureTarget {
 impl RenderTarget for TextureTarget {
     type Frame = TextureTargetFrame;
 
+    const RETAINS_PRESENTED_FRAME: bool = true;
+
     fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
         *self =
             TextureTarget::new(device, (width, height)).expect("Unable to resize texture target");
