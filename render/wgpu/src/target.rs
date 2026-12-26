@@ -15,6 +15,8 @@ pub trait RenderTargetFrame: Debug {
 pub trait RenderTarget: Debug + 'static {
     type Frame: RenderTargetFrame;
 
+    const RETAINS_PRESENTED_FRAME: bool = false;
+
     fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32);
 
     fn format(&self) -> wgpu::TextureFormat;
@@ -111,6 +113,8 @@ impl SwapChainTarget {
 
 impl RenderTarget for SwapChainTarget {
     type Frame = SwapChainTargetFrame;
+
+    const RETAINS_PRESENTED_FRAME: bool = cfg!(target_family = "wasm");
 
     fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
         self.surface_config.width = width;

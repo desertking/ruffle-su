@@ -3,6 +3,7 @@ use crate::bitmap::{BitmapHandle, PixelRegion, PixelSnapping};
 use crate::matrix::Matrix;
 use crate::pixel_bender::PixelBenderShaderHandle;
 use crate::transform::Transform;
+use std::sync::Arc;
 use swf::{BlendMode, Color, Twips};
 
 pub trait CommandHandler {
@@ -171,6 +172,15 @@ impl CommandList {
             .any(|command| matches!(command, Command::Blend(..)))
     }
 
+    pub fn draws_same_as(&self, other: &Self) -> bool {
+        self.commands.len() == other.commands.len()
+            && self
+                .commands
+                .iter()
+                .zip(&other.commands)
+                .all(|(a, b)| a.draws_same_as(b))
+    }
+
     pub fn append(&mut self, other: CommandList) {
         if self.maskers_in_progress <= 1 {
             self.commands.extend(other.commands);
@@ -323,4 +333,146 @@ pub enum Command {
     DeactivateMask,
     PopMask,
     Blend(CommandList, RenderBlendMode),
+}
+
+impl Command {
+    fn draws_same_as(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::RenderBitmap {
+                    bitmap,
+                    transform,
+                    smoothing,
+                    pixel_snapping,
+                    region,
+                },
+                Self::RenderBitmap {
+                    bitmap: other_bitmap,
+                    transform: other_transform,
+                    smoothing: other_smoothing,
+                    pixel_snapping: other_pixel_snapping,
+                    region: other_region,
+                },
+            ) => {
+                bitmap == other_bitmap
+                    && transform == other_transform
+                    && smoothing == other_smoothing
+                    && pixel_snapping == other_pixel_snapping
+                    && region == other_region
+            }
+            (
+                Self::RenderShape { shape, transform },
+                Self::RenderShape {
+                    shape: other_shape,
+                    transform: other_transform,
+                },
+            ) => Arc::ptr_eq(&shape.0, &other_shape.0) && transform == other_transform,
+            (
+                Self::RenderAlphaMask {
+                    maskee_commands,
+                    mask_commands,
+                },
+                Self::RenderAlphaMask {
+                    maskee_commands: other_maskee_commands,
+                    mask_commands: other_mask_commands,
+                },
+            ) => {
+                maskee_commands.draws_same_as(other_maskee_commands)
+                    && mask_commands.draws_same_as(other_mask_commands)
+            }
+            (
+                Self::DrawRect { color, matrix },
+                Self::DrawRect {
+                    color: other_color,
+                    matrix: other_matrix,
+                },
+            )
+            | (
+                Self::DrawLine { color, matrix },
+                Self::DrawLine {
+                    color: other_color,
+                    matrix: other_matrix,
+                },
+            )
+            | (
+                Self::DrawLineRect { color, matrix },
+                Self::DrawLineRect {
+                    color: other_color,
+                    matrix: other_matrix,
+                },
+            ) => color == other_color && matrix == other_matrix,
+            (Self::PushMask, Self::PushMask)
+            | (Self::ActivateMask, Self::ActivateMask)
+            | (Self::DeactivateMask, Self::DeactivateMask)
+            | (Self::PopMask, Self::PopMask) => true,
+            (
+                Self::Blend(commands, RenderBlendMode::Builtin(mode)),
+                Self::Blend(other_commands, RenderBlendMode::Builtin(other_mode)),
+            ) => mode == other_mode && commands.draws_same_as(other_commands),
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::ShapeHandleImpl;
+    use crate::bitmap::BitmapHandleImpl;
+
+    #[derive(Debug)]
+    struct Handle(#[expect(dead_code)] u8);
+
+    impl BitmapHandleImpl for Handle {}
+    impl ShapeHandleImpl for Handle {}
+
+    fn transform(x: i32) -> Transform {
+        Transform {
+            matrix: Matrix::translate(Twips::new(x), Twips::ZERO),
+            ..Default::default()
+        }
+    }
+
+    fn frame(bitmap: &BitmapHandle, shape: &ShapeHandle, x: i32, mode: BlendMode) -> CommandList {
+        let mut inner = CommandList::new();
+        inner.render_shape(shape.clone(), transform(x));
+        let mut list = CommandList::new();
+        list.push_mask();
+        list.draw_rect(Color::WHITE, Matrix::IDENTITY);
+        list.activate_mask();
+        list.render_bitmap(
+            bitmap.clone(),
+            transform(0),
+            true,
+            PixelSnapping::Auto,
+            PixelRegion::for_whole_size(4, 4),
+        );
+        list.deactivate_mask();
+        list.pop_mask();
+        list.blend(inner, RenderBlendMode::Builtin(mode));
+        list
+    }
+
+    #[test]
+    fn only_identical_frames_draw_the_same() {
+        let bitmap = BitmapHandle(Arc::new(Handle(0)));
+        let shape = ShapeHandle(Arc::new(Handle(1)));
+        let first = frame(&bitmap, &shape, 0, BlendMode::Normal);
+        assert!(first.draws_same_as(&frame(&bitmap, &shape, 0, BlendMode::Normal)));
+        assert!(!first.draws_same_as(&frame(&bitmap, &shape, 1, BlendMode::Normal)));
+        assert!(!first.draws_same_as(&frame(&bitmap, &shape, 0, BlendMode::Add)));
+        let other_bitmap = BitmapHandle(Arc::new(Handle(0)));
+        assert!(!first.draws_same_as(&frame(&other_bitmap, &shape, 0, BlendMode::Normal)));
+        let other_shape = ShapeHandle(Arc::new(Handle(1)));
+        assert!(!first.draws_same_as(&frame(&bitmap, &other_shape, 0, BlendMode::Normal)));
+        assert!(!first.draws_same_as(&CommandList::new()));
+    }
+
+    #[test]
+    fn stage3d_frames_never_draw_the_same() {
+        let bitmap = BitmapHandle(Arc::new(Handle(0)));
+        let mut list = CommandList::new();
+        list.render_stage3d(bitmap, transform(0));
+        assert!(!list.draws_same_as(&list));
+    }
 }

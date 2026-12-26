@@ -91,6 +91,7 @@ pub struct WgpuRenderBackend<T: RenderTarget> {
     active_frame: ActiveFrame,
     profiler: GpuProfiler,
     cpu_raster_credit: u32,
+    presented_frame: Option<(Color, CommandList)>,
 }
 
 const CPU_RASTER_CREDIT: u32 = 64;
@@ -188,6 +189,7 @@ impl WgpuRenderBackend<SwapChainTarget> {
         let surface = unsafe { descriptors.wgpu_instance.create_surface_unsafe(window)? };
         self.target =
             SwapChainTarget::new(surface, &descriptors.adapter, size, &descriptors.device);
+        self.presented_frame = None;
         Ok(())
     }
 }
@@ -299,6 +301,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
             active_frame,
             profiler,
             cpu_raster_credit: 0,
+            presented_frame: None,
         })
     }
 
@@ -448,6 +451,7 @@ impl<T: RenderTarget> WgpuRenderBackend<T> {
 
 impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
     fn set_viewport_dimensions(&mut self, dimensions: ViewportDimensions) {
+        self.presented_frame = None;
         // Avoid panics from creating 0-sized framebuffers.
         // TODO: find a way to bubble an error when the size is too large
         let width = std::cmp::max(
@@ -527,6 +531,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
     }
 
     fn set_quality(&mut self, quality: StageQuality) {
+        self.presented_frame = None;
         self.surface = Surface::new(
             &self.descriptors,
             quality,
@@ -572,6 +577,17 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         commands: CommandList,
         cache_entries: Vec<BitmapCacheEntry>,
     ) {
+        let presented_frame = self.presented_frame.take();
+        if T::RETAINS_PRESENTED_FRAME && cache_entries.is_empty() {
+            if let Some((presented_clear, presented_commands)) = presented_frame
+                && presented_clear == clear
+                && presented_commands.draws_same_as(&commands)
+            {
+                self.presented_frame = Some((presented_clear, presented_commands));
+                return;
+            }
+        }
+
         let Some(frame_output) = self.target.get_next_texture() else {
             // Attempt to recreate the swap chain in this case.
             self.target.resize(
@@ -665,6 +681,10 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             self.active_frame.maybe_flush(&self.descriptors);
         }
 
+        if T::RETAINS_PRESENTED_FRAME {
+            self.presented_frame = Some((clear, commands.clone()));
+        }
+
         self.surface.draw_commands_and_copy_to(
             frame_output.view(),
             RenderTargetMode::FreshWithColor(wgpu::Color {
@@ -701,6 +721,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
 
     #[instrument(level = "debug", skip_all)]
     fn register_bitmap(&mut self, bitmap: Bitmap<'_>) -> Result<BitmapHandle, BitmapError> {
+        self.presented_frame = None;
         let mut bitmap = bitmap.to_rgba();
 
         self.clamp_bitmap(&mut bitmap);
@@ -766,6 +787,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         bitmap: Bitmap<'_>,
         mut region: PixelRegion,
     ) -> Result<(), BitmapError> {
+        self.presented_frame = None;
         if region.width() == 0 || region.height() == 0 {
             // Nothing to do. It's important to bail out now, as the
             // write_texture call panics when the source buffer is of zero size.
@@ -823,6 +845,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         quality: StageQuality,
         bounds: PixelRegion,
     ) -> Option<Box<dyn SyncHandle>> {
+        self.presented_frame = None;
         let texture = as_texture(&handle);
 
         let extent = wgpu::Extent3d {
@@ -876,6 +899,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         bounds: PixelRegion,
         draw_region: PixelRegion,
     ) -> Option<Box<dyn SyncHandle>> {
+        self.presented_frame = None;
         let texture = as_texture(&handle);
         let (width, height) = (texture.texture.width(), texture.texture.height());
         let mut region = PixelRegion::for_region(
@@ -997,6 +1021,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         dest_point: (u32, u32),
         bounds: PixelRegion,
     ) -> Option<Box<dyn SyncHandle>> {
+        self.presented_frame = None;
         let source_texture = as_texture(source);
         let dest_texture = as_texture(&destination);
         if source_texture.texture == dest_texture.texture
@@ -1062,6 +1087,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         height: u32,
         rgba: &mut [u8],
     ) -> Option<PixelRegion> {
+        self.presented_frame = None;
         let mut cpu_commands = Vec::with_capacity(commands.commands.len());
         for command in &commands.commands {
             cpu_commands.push(match command {
@@ -1136,6 +1162,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         width: u32,
         height: u32,
     ) -> Option<Vec<u8>> {
+        self.presented_frame = None;
         let cost = cpu_filter::cost(filter, width, height)?;
         let large = cost > SMALL_CPU_FILTER_COST;
         if cost > LARGE_CPU_FILTER_COST || (large && self.cpu_raster_credit == 0) {
@@ -1175,6 +1202,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         dest_point: (i32, i32),
         filter: Filter,
     ) -> Option<Box<dyn SyncHandle>> {
+        self.presented_frame = None;
         let source_texture = as_texture(&source);
         let dest_texture = as_texture(&destination);
 
@@ -1272,6 +1300,7 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
         arguments: &[PixelBenderShaderArgument],
         target: &PixelBenderTarget,
     ) -> Result<PixelBenderOutput, BitmapError> {
+        self.presented_frame = None;
         let output_channels = shader
             .0
             .parsed_shader()
