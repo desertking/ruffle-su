@@ -318,6 +318,9 @@ enum RunState {
 const MAX_FRAMES_PER_TICK: u32 = 5;
 
 fn catch_up_frames(frame_time: f64, tick_time: f64, average_run_frame_time: f64) -> u32 {
+    if frame_time <= 0.0 {
+        return 1;
+    }
     let budget = frame_time.max(tick_time / 3.0);
     ((budget / average_run_frame_time) as u32).clamp(1, MAX_FRAMES_PER_TICK)
 }
@@ -3464,6 +3467,12 @@ mod frame_pacing_tests {
         assert_eq!(catch_up_frames(10.0, 16.7, 6.0), 1);
         assert_eq!(catch_up_frames(10.0, 60.0, 6.0), 3);
         assert_eq!(catch_up_frames(10.0, 1000.0, 6.0), MAX_FRAMES_PER_TICK);
+    }
+
+    #[test]
+    fn missing_frame_rate_runs_one_frame_per_tick() {
+        assert_eq!(catch_up_frames(0.0, 33.3, 0.0), 1);
+        assert_eq!(catch_up_frames(0.0, 33.3, 2.0), 1);
     }
 
     #[test]
