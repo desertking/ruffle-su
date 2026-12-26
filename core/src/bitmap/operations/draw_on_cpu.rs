@@ -173,44 +173,128 @@ pub fn draw_transformed_on_cpu<'gc>(
         return true;
     }
 
-    let ia = d / det;
-    let ic = -c / det;
-    let ib = -b / det;
-    let id = a / det;
-
-    for y in region.y_min..region.y_max {
-        let py = y as f64 + 0.5 - ty;
-        for x in region.x_min..region.x_max {
-            let px = x as f64 + 0.5 - tx;
-            let u = ia * px + ic * py;
-            let v = ib * px + id * py;
-            if !(inside(u, sw as f64, ia, ic) && inside(v, sh as f64, ib, id)) {
-                continue;
-            }
-            let mut color = if smoothing {
-                sample_bilinear(&source, u, v, sw, sh)
-            } else {
-                source.get_pixel32_raw((u as u32).min(sw - 1), (v as u32).min(sh - 1))
-            };
-            if !source_transparent {
-                color = color.with_alpha(255);
-            }
-            if has_color_transform {
-                color =
-                    Color::from(color_transform * swf::Color::from(color.to_un_multiplied_alpha()))
-                        .to_premultiplied_alpha(true);
-            }
-            let under = dest.get_pixel32_raw(x, y);
-            let mut out = blend.apply(under, color);
-            if opaque {
-                out = out.with_alpha(255);
-            }
-            dest.set_pixel32_raw(x, y, out);
-        }
+    let target_width = dest.width() as usize;
+    let draw = TransformedDraw {
+        source: source.raw_pixels(),
+        source_width: sw,
+        source_height: sh,
+        source_transparent,
+        inverse: [d / det, -c / det, -b / det, a / det],
+        tx,
+        ty,
+        color_transform: has_color_transform.then_some(color_transform),
+        smoothing,
+        region,
+        target_width,
+        target_opaque: opaque,
+    };
+    let pixels = dest.raw_pixels_mut();
+    match blend {
+        CpuBlend::Normal => draw.run(pixels, |under, color| CpuBlend::Normal.apply(under, color)),
+        CpuBlend::Add => draw.run(pixels, |under, color| CpuBlend::Add.apply(under, color)),
+        CpuBlend::Multiply => draw.run(pixels, |under, color| {
+            CpuBlend::Multiply.apply(under, color)
+        }),
+        CpuBlend::Screen => draw.run(pixels, |under, color| CpuBlend::Screen.apply(under, color)),
     }
 
     dest.set_cpu_dirty(context.gc(), region);
     true
+}
+
+struct TransformedDraw<'a> {
+    source: &'a [Color],
+    source_width: u32,
+    source_height: u32,
+    source_transparent: bool,
+    inverse: [f64; 4],
+    tx: f64,
+    ty: f64,
+    color_transform: Option<&'a ColorTransform>,
+    smoothing: bool,
+    region: PixelRegion,
+    target_width: usize,
+    target_opaque: bool,
+}
+
+impl TransformedDraw<'_> {
+    fn run(&self, target: &mut [Color], apply: impl Fn(Color, Color) -> Color) {
+        let [ia, ic, ib, id] = self.inverse;
+        let (sw, sh) = (self.source_width, self.source_height);
+        let (max_u, max_v) = (sw as f64, sh as f64);
+        let region = self.region;
+        let target_alpha = if self.target_opaque { 255 } else { 0 };
+        let skip_transparent =
+            self.source_transparent && self.finish(Color::default()) == Color::default();
+
+        for y in region.y_min..region.y_max {
+            let py = y as f64 + 0.5 - self.ty;
+            let (row_u, row_v) = (ic * py, id * py);
+            let position = |x: u32| {
+                let px = x as f64 + 0.5 - self.tx;
+                (ia * px + row_u, ib * px + row_v)
+            };
+            let mut span = (region.x_min, region.x_max);
+            clip_span(&mut span, |x| position(x).0, max_u, ia, ic);
+            clip_span(&mut span, |x| position(x).1, max_v, ib, id);
+            if span.0 >= span.1 {
+                continue;
+            }
+
+            let row = y as usize * self.target_width;
+            let target = &mut target[row + span.0 as usize..row + span.1 as usize];
+            for (x, pixel) in (span.0..span.1).zip(target) {
+                let (u, v) = position(x);
+                let color = if self.smoothing {
+                    sample_bilinear(self.source, u, v, sw, sh)
+                } else {
+                    let (x, y) = ((u as u32).min(sw - 1), (v as u32).min(sh - 1));
+                    self.source[(x + y * sw) as usize]
+                };
+                if skip_transparent && color.is_transparent_black() {
+                    *pixel = pixel.with_alpha(pixel.alpha() | target_alpha);
+                    continue;
+                }
+                let out = apply(*pixel, self.finish(color));
+                *pixel = out.with_alpha(out.alpha() | target_alpha);
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn finish(&self, mut color: Color) -> Color {
+        if !self.source_transparent {
+            color = color.with_alpha(255);
+        }
+        if let Some(color_transform) = self.color_transform {
+            color = Color::from(color_transform * swf::Color::from(color.to_un_multiplied_alpha()))
+                .to_premultiplied_alpha(true);
+        }
+        color
+    }
+}
+
+fn clip_span(span: &mut (u32, u32), position: impl Fn(u32) -> f64, max: f64, dx: f64, dy: f64) {
+    let partition = |(mut low, mut high): (u32, u32), pred: &dyn Fn(u32) -> bool| {
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if pred(middle) {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        low
+    };
+    let above_low = |x| is_above_low(position(x), dx, dy);
+    let below_high = |x| is_below_high(position(x), max, dx, dy);
+    if dx >= 0.0 {
+        span.0 = partition(*span, &|x| !above_low(x));
+        span.1 = partition(*span, &below_high);
+    } else {
+        span.0 = partition(*span, &|x| !below_high(x));
+        span.1 = partition(*span, &above_low);
+    }
 }
 
 fn blend_rows(
@@ -244,49 +328,233 @@ fn div_255(value: u32) -> u8 {
     ((value + 127) / 255).min(255) as u8
 }
 
-fn inside(t: f64, max: f64, dx: f64, dy: f64) -> bool {
-    const EPSILON: f64 = 1e-9;
-    let includes_low = dx > 0.0 || (dx == 0.0 && dy > 0.0);
-    let includes_high = dx < 0.0 || (dx == 0.0 && dy < 0.0);
-    let above_low = if t.abs() < EPSILON {
-        includes_low
+const EDGE_EPSILON: f64 = 1e-9;
+
+fn is_above_low(t: f64, dx: f64, dy: f64) -> bool {
+    if t.abs() < EDGE_EPSILON {
+        dx > 0.0 || (dx == 0.0 && dy > 0.0)
     } else {
         t > 0.0
-    };
-    let below_high = if (t - max).abs() < EPSILON {
-        includes_high
-    } else {
-        t < max
-    };
-    above_low && below_high
+    }
 }
 
-fn sample_bilinear(source: &BitmapRawData<'_>, u: f64, v: f64, sw: u32, sh: u32) -> Color {
+fn is_below_high(t: f64, max: f64, dx: f64, dy: f64) -> bool {
+    if (t - max).abs() < EDGE_EPSILON {
+        dx < 0.0 || (dx == 0.0 && dy < 0.0)
+    } else {
+        t < max
+    }
+}
+
+#[inline(always)]
+fn sample_bilinear(source: &[Color], u: f64, v: f64, sw: u32, sh: u32) -> Color {
     let fx = u - 0.5;
     let fy = v - 0.5;
     let x0f = fx.floor();
     let y0f = fy.floor();
     let wx = (fx - x0f) as f32;
     let wy = (fy - y0f) as f32;
-    let clamp_x = |i: f64| i.clamp(0.0, (sw - 1) as f64) as u32;
-    let clamp_y = |i: f64| i.clamp(0.0, (sh - 1) as f64) as u32;
-    let (xa, xb) = (clamp_x(x0f), clamp_x(x0f + 1.0));
-    let (ya, yb) = (clamp_y(y0f), clamp_y(y0f + 1.0));
-    let c00 = source.get_pixel32_raw(xa, ya);
-    let c10 = source.get_pixel32_raw(xb, ya);
-    let c01 = source.get_pixel32_raw(xa, yb);
-    let c11 = source.get_pixel32_raw(xb, yb);
-    let mix = |p00: u8, p10: u8, p01: u8, p11: u8| {
-        let top = p00 as f32 + (p10 as f32 - p00 as f32) * wx;
-        let bottom = p01 as f32 + (p11 as f32 - p01 as f32) * wx;
-        (top + (bottom - top) * wy).round().clamp(0.0, 255.0) as u8
+    let (x0, y0) = (x0f as i32, y0f as i32);
+    let (max_x, max_y) = (sw as i32 - 1, sh as i32 - 1);
+    let (xa, xb) = (x0.clamp(0, max_x), (x0 + 1).clamp(0, max_x));
+    let (ya, yb) = (y0.clamp(0, max_y), (y0 + 1).clamp(0, max_y));
+    let top = &source[ya as usize * sw as usize..][..sw as usize];
+    let bottom = &source[yb as usize * sw as usize..][..sw as usize];
+    let (c00, c10) = (top[xa as usize], top[xb as usize]);
+    let (c01, c11) = (bottom[xa as usize], bottom[xb as usize]);
+    if c00 == c10 && c00 == c01 && c00 == c11 {
+        let alpha = c00.alpha();
+        return Color::rgba(
+            c00.red().min(alpha),
+            c00.green().min(alpha),
+            c00.blue().min(alpha),
+            alpha,
+        );
+    }
+
+    let lanes = |color: Color| {
+        [
+            color.red() as f32,
+            color.green() as f32,
+            color.blue() as f32,
+            color.alpha() as f32,
+        ]
     };
-    let alpha = mix(c00.alpha(), c10.alpha(), c01.alpha(), c11.alpha());
-    let channel = |p: u8| p.min(alpha);
+    let (c00, c10, c01, c11) = (lanes(c00), lanes(c10), lanes(c01), lanes(c11));
+    let mixed: [i32; 4] = std::array::from_fn(|i| {
+        let top = c00[i] + (c10[i] - c00[i]) * wx;
+        let bottom = c01[i] + (c11[i] - c01[i]) * wx;
+        round_to_i32(top + (bottom - top) * wy)
+    });
+    let alpha = mixed[3];
     Color::rgba(
-        channel(mix(c00.red(), c10.red(), c01.red(), c11.red())),
-        channel(mix(c00.green(), c10.green(), c01.green(), c11.green())),
-        channel(mix(c00.blue(), c10.blue(), c01.blue(), c11.blue())),
-        alpha,
+        mixed[0].min(alpha) as u8,
+        mixed[1].min(alpha) as u8,
+        mixed[2].min(alpha) as u8,
+        alpha as u8,
     )
+}
+
+#[inline(always)]
+fn round_to_i32(value: f32) -> i32 {
+    let floor = value as i32;
+    floor + (value - floor as f32 >= 0.5) as i32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::rngs::SmallRng;
+    use rand::{RngExt, SeedableRng};
+
+    fn draw_pixel_by_pixel(draw: &TransformedDraw<'_>, target: &mut [Color], blend: CpuBlend) {
+        let [ia, ic, ib, id] = draw.inverse;
+        let (sw, sh) = (draw.source_width, draw.source_height);
+        let texel = |x: f64, y: f64| {
+            let x = x.clamp(0.0, (sw - 1) as f64) as u32;
+            let y = y.clamp(0.0, (sh - 1) as f64) as u32;
+            draw.source[(x + y * sw) as usize]
+        };
+        for y in draw.region.y_min..draw.region.y_max {
+            for x in draw.region.x_min..draw.region.x_max {
+                let px = x as f64 + 0.5 - draw.tx;
+                let py = y as f64 + 0.5 - draw.ty;
+                let u = ia * px + ic * py;
+                let v = ib * px + id * py;
+                if !(is_above_low(u, ia, ic)
+                    && is_below_high(u, sw as f64, ia, ic)
+                    && is_above_low(v, ib, id)
+                    && is_below_high(v, sh as f64, ib, id))
+                {
+                    continue;
+                }
+                let color = if draw.smoothing {
+                    let (fx, fy) = (u - 0.5, v - 0.5);
+                    let (x0, y0) = (fx.floor(), fy.floor());
+                    let (wx, wy) = ((fx - x0) as f32, (fy - y0) as f32);
+                    let corners = [
+                        texel(x0, y0),
+                        texel(x0 + 1.0, y0),
+                        texel(x0, y0 + 1.0),
+                        texel(x0 + 1.0, y0 + 1.0),
+                    ];
+                    let mix = |channel: fn(&Color) -> u8| {
+                        let [p00, p10, p01, p11] = corners.map(|c| channel(&c) as f32);
+                        let top = p00 + (p10 - p00) * wx;
+                        let bottom = p01 + (p11 - p01) * wx;
+                        (top + (bottom - top) * wy).round().clamp(0.0, 255.0) as u8
+                    };
+                    let alpha = mix(Color::alpha);
+                    Color::rgba(
+                        mix(Color::red).min(alpha),
+                        mix(Color::green).min(alpha),
+                        mix(Color::blue).min(alpha),
+                        alpha,
+                    )
+                } else {
+                    texel(u.floor(), v.floor())
+                };
+                let pixel = &mut target[x as usize + y as usize * draw.target_width];
+                let mut out = blend.apply(*pixel, draw.finish(color));
+                if draw.target_opaque {
+                    out = out.with_alpha(255);
+                }
+                *pixel = out;
+            }
+        }
+    }
+
+    fn random_color(rng: &mut SmallRng, transparent: bool) -> Color {
+        let alpha = match rng.random_range(0..4) {
+            _ if !transparent => 255,
+            0 | 1 => 0,
+            2 => 255,
+            _ => rng.random(),
+        };
+        Color::rgba(rng.random(), rng.random(), rng.random(), alpha).to_premultiplied_alpha(true)
+    }
+
+    #[test]
+    fn random_draws_match_a_pixel_by_pixel_evaluation() {
+        let mut rng = SmallRng::seed_from_u64(3017);
+        let blends = [
+            CpuBlend::Normal,
+            CpuBlend::Add,
+            CpuBlend::Multiply,
+            CpuBlend::Screen,
+        ];
+        let transforms = [
+            ColorTransform {
+                a_multiply: swf::Fixed8::from_f32(0.5),
+                ..Default::default()
+            },
+            ColorTransform {
+                a_add: 40,
+                r_add: 90,
+                ..Default::default()
+            },
+        ];
+        for index in 0..4000 {
+            let (sw, sh) = (rng.random_range(1..24), rng.random_range(1..24));
+            let source_transparent = index % 5 != 0;
+            let mut source: Vec<_> = (0..sw * sh)
+                .map(|_| random_color(&mut rng, source_transparent))
+                .collect();
+            if index % 3 == 0 {
+                let color = source[0];
+                source
+                    .iter_mut()
+                    .skip(1)
+                    .step_by(2)
+                    .for_each(|c| *c = color);
+            }
+            let angle: f64 = match index % 4 {
+                0 => rng.random_range(0..4) as f64 * std::f64::consts::FRAC_PI_2,
+                _ => rng.random_range(0.0..std::f64::consts::TAU),
+            };
+            let scale = if index % 2 == 0 {
+                1.0
+            } else {
+                rng.random_range(0.3..3.0)
+            };
+            let [a, b] = [angle.cos() * scale, angle.sin() * scale].map(|v| v as f32 as f64);
+            let (c, d) = (-b, a);
+            let det = a * d - b * c;
+            let (tw, th) = (48, 40);
+            let draw = TransformedDraw {
+                source: &source,
+                source_width: sw,
+                source_height: sh,
+                source_transparent,
+                inverse: [d / det, -c / det, -b / det, a / det],
+                tx: rng.random_range(-200..1000) as f64 / 20.0,
+                ty: rng.random_range(-200..1000) as f64 / 20.0,
+                color_transform: transforms.get(index % 7),
+                smoothing: index % 6 != 0,
+                region: PixelRegion::for_region(1, 2, tw - 3, th - 4),
+                target_width: tw as usize,
+                target_opaque: index % 11 < 5,
+            };
+            let mut expected: Vec<_> = (0..tw * th)
+                .map(|_| random_color(&mut rng, !draw.target_opaque))
+                .collect();
+            let mut actual = expected.clone();
+            for blend in blends {
+                draw_pixel_by_pixel(&draw, &mut expected, blend);
+                draw.run(&mut actual, |under, color| blend.apply(under, color));
+                assert!(expected == actual, "draw {index} differs");
+            }
+        }
+    }
+
+    #[test]
+    fn rounding_matches_f32_round() {
+        for bits in (0..=255.0f32.to_bits()).step_by(97) {
+            let value = f32::from_bits(bits);
+            assert_eq!(round_to_i32(value), value.round() as i32, "{value}");
+        }
+        let below_half = f32::from_bits(0.5f32.to_bits() - 1);
+        assert_eq!(round_to_i32(below_half), 0);
+        assert_eq!(round_to_i32(0.5), 1);
+    }
 }
