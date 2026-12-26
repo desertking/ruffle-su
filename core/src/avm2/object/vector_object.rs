@@ -321,4 +321,22 @@ impl<'gc> TObject<'gc> for VectorObject<'gc> {
             Ok(Value::Null)
         }
     }
+
+    fn get_enumerant_value(
+        self,
+        index: u32,
+        activation: &mut Activation<'_, 'gc>,
+    ) -> Result<Value<'gc>, Error<'gc>> {
+        if let Some(position) = index.checked_sub(1)
+            && (position as usize) < self.0.vector.borrow().length()
+        {
+            return self.0.vector.borrow().get(position as usize, activation);
+        }
+
+        let name = self
+            .get_enumerant_name(index, activation)?
+            .coerce_to_string(activation)?;
+
+        Value::from(self).get_public_property(name, activation)
+    }
 }

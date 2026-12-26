@@ -283,6 +283,24 @@ impl<'gc> TObject<'gc> for ArrayObject<'gc> {
         }
     }
 
+    fn get_enumerant_value(
+        self,
+        index: u32,
+        activation: &mut Activation<'_, 'gc>,
+    ) -> Result<Value<'gc>, Error<'gc>> {
+        if let Some(position) = index.checked_sub(1)
+            && let Some(value) = self.0.array.borrow().get(position as usize)
+        {
+            return Ok(value);
+        }
+
+        let name = self
+            .get_enumerant_name(index, activation)?
+            .coerce_to_string(activation)?;
+
+        Value::from(self).get_public_property(name, activation)
+    }
+
     fn property_is_enumerable(&self, name: AvmString<'gc>) -> bool {
         ArrayIndex::from_wstr(&name)
             .is_some_and(|index| index.as_usize() < self.0.array.borrow().length())
