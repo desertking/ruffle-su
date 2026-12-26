@@ -79,13 +79,15 @@ pub fn run_all_phases_avm2(context: &mut UpdateContext<'_>) {
 
     *context.frame_phase = FramePhase::Enter;
     OrphanManager::each_orphan_obj(context, |orphan, context| {
-        orphan.enter_frame(context);
+        if !orphan.base().timeline_idle() {
+            orphan.enter_frame(context);
+        }
     });
     stage.enter_frame(context);
 
     *context.frame_phase = FramePhase::Construct;
     OrphanManager::each_orphan_obj(context, |orphan, context| {
-        if orphan.needs_frame_visit() {
+        if !orphan.base().timeline_idle() && orphan.needs_frame_visit() {
             orphan.construct_frame(context);
         }
     });
@@ -94,7 +96,7 @@ pub fn run_all_phases_avm2(context: &mut UpdateContext<'_>) {
 
     *context.frame_phase = FramePhase::FrameScripts;
     OrphanManager::each_orphan_obj(context, |orphan, context| {
-        if orphan.base().frame_work_pending() {
+        if !orphan.base().timeline_idle() && orphan.base().frame_work_pending() {
             orphan.run_frame_scripts(context);
         }
     });
@@ -153,7 +155,7 @@ pub fn run_inner_goto_frame<'gc>(
 
     *context.frame_phase = FramePhase::Construct;
     OrphanManager::each_orphan_obj(context, |orphan, context| {
-        if orphan.needs_frame_visit() {
+        if !orphan.base().timeline_idle() && orphan.needs_frame_visit() {
             orphan.construct_frame(context);
         }
     });
@@ -163,7 +165,7 @@ pub fn run_inner_goto_frame<'gc>(
     *context.frame_phase = FramePhase::FrameScripts;
     stage.run_frame_scripts(context);
     OrphanManager::each_orphan_obj(context, |orphan, context| {
-        if orphan.base().frame_work_pending() {
+        if !orphan.base().timeline_idle() && orphan.base().frame_work_pending() {
             orphan.run_frame_scripts(context);
         }
     });
