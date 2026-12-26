@@ -1,0 +1,32 @@
+num_ticks = 12
+
+[image_comparisons.tick3]
+tolerance = 0
+trigger = 3
+
+[image_comparisons.tick4]
+tolerance = 0
+trigger = 4
+
+[image_comparisons.tick5]
+tolerance = 0
+trigger = 5
+
+[image_comparisons.tick6]
+tolerance = 0
+trigger = 6
+
+[image_comparisons.tick8]
+tolerance = 0
+trigger = 8
+
+[image_comparisons.tick9]
+tolerance = 0
+trigger = 9
+
+[image_comparisons.tick12]
+tolerance = 0
+trigger = 12
+
+[player_options]
+with_renderer = { optional = false, quality = "low" }

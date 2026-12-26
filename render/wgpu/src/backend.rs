@@ -596,16 +596,6 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             }
         }
 
-        let Some(frame_output) = self.target.get_next_texture() else {
-            // Attempt to recreate the swap chain in this case.
-            self.target.resize(
-                &self.descriptors.device,
-                self.target.width(),
-                self.target.height(),
-            );
-            return;
-        };
-
         for entry in cache_entries {
             let texture = as_texture(&entry.handle);
             let surface = Surface::new(
@@ -691,6 +681,16 @@ impl<T: RenderTarget + 'static> RenderBackend for WgpuRenderBackend<T> {
             // but its hundreds of children each have their own bitmap caches).
             self.active_frame.maybe_flush(&self.descriptors);
         }
+
+        let Some(frame_output) = self.target.get_next_texture() else {
+            // Attempt to recreate the swap chain in this case.
+            self.target.resize(
+                &self.descriptors.device,
+                self.target.width(),
+                self.target.height(),
+            );
+            return;
+        };
 
         if T::RETAINS_PRESENTED_FRAME {
             self.presented_frame = Some((clear, commands.clone()));

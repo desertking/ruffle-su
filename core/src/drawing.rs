@@ -268,6 +268,9 @@ impl Drawing {
 
     pub fn render(&self, context: &mut RenderContext) {
         if let Some(handle) = self.register_or_replace(context.renderer) {
+            if !self.bitmaps.is_empty() {
+                context.library.filter_cache.mark_volatile();
+            }
             context
                 .commands
                 .render_shape(handle, context.transform_stack.transform());

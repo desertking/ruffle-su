@@ -35,6 +35,7 @@ mod avm2_button;
 mod bitmap;
 mod container;
 mod edit_text;
+mod filter_cache;
 mod graphic;
 mod interactive;
 mod loader_display;
@@ -58,12 +59,14 @@ pub use bitmap::{Bitmap, BitmapClass};
 #[allow(unused)]
 pub use edit_text::LayoutDebugBoxesFlag;
 pub use edit_text::{AutoSizeMode, EditText, TextSelection};
+pub use filter_cache::FilterCache;
+use filter_cache::{FilteredContent, Lookup};
 pub use graphic::Graphic;
 pub use interactive::{Avm2MousePick, InteractiveObject, TInteractiveObject};
 pub use loader_display::LoaderDisplay;
 pub use morph_shape::MorphShape;
 pub use movie_clip::{GotoInfo, MovieClip, MovieClipHandle, MovieClipWeak, Scene, StopOrPlay};
-use ruffle_render::backend::{BitmapCacheEntry, RenderBackend};
+use ruffle_render::backend::RenderBackend;
 use ruffle_render::bitmap::{BitmapInfo, PixelSnapping};
 use ruffle_render::blend::ExtendedBlendMode;
 use ruffle_render::commands::{CommandHandler, CommandList, RenderBlendMode};
@@ -114,6 +117,8 @@ pub struct BitmapCache {
     /// The current contents of the cache, if any. Values are post-filters.
     bitmap: Option<BitmapInfo>,
 
+    shared: bool,
+
     /// Whether we warned that this bitmap was too large to be cached
     warned_for_oversize: bool,
 }
@@ -149,7 +154,8 @@ impl BitmapCache {
         actual_height: u32,
         draw_offset: Point<i32>,
         swf_version: u8,
-    ) {
+        defer_allocation: bool,
+    ) -> bool {
         self.matrix_a = matrix.a;
         self.matrix_b = matrix.b;
         self.matrix_c = matrix.c;
@@ -157,12 +163,32 @@ impl BitmapCache {
         self.source_width = source_width;
         self.source_height = source_height;
         self.draw_offset = draw_offset;
-        if let Some(current) = &mut self.bitmap
+        if defer_allocation
+            && renderer.is_offscreen_supported()
+            && (1..=MAX_DEFERRED_SIZE).contains(&actual_width)
+            && (1..=MAX_DEFERRED_SIZE).contains(&actual_height)
+        {
+            return true;
+        }
+        self.allocate(renderer, actual_width, actual_height, swf_version);
+        false
+    }
+
+    fn allocate(
+        &mut self,
+        renderer: &mut dyn RenderBackend,
+        actual_width: u32,
+        actual_height: u32,
+        swf_version: u8,
+    ) {
+        if !self.shared
+            && let Some(current) = &mut self.bitmap
             && current.width == actual_width
             && current.height == actual_height
         {
             return; // No need to resize it
         }
+        self.shared = false;
         let acceptable_size = if swf_version > 9 {
             let total = actual_width * actual_height;
             actual_width < 8191 && actual_height < 8191 && total < 16777215
@@ -196,7 +222,14 @@ impl BitmapCache {
     fn bitmap(&self) -> Option<BitmapInfo> {
         self.bitmap.clone()
     }
+
+    fn share(&mut self, bitmap: BitmapInfo) {
+        self.bitmap = Some(bitmap);
+        self.shared = true;
+    }
 }
+
+const MAX_DEFERRED_SIZE: u32 = 1024;
 
 #[derive(Clone)]
 pub struct RenderOptions {
@@ -1133,7 +1166,9 @@ impl BoundsMode {
 }
 
 struct DrawCacheInfo {
-    bitmap: BitmapInfo,
+    bitmap: Option<BitmapInfo>,
+    width: u32,
+    height: u32,
     dirty: bool,
     base_transform: Transform,
     bounds: Rectangle<Twips>,
@@ -1143,6 +1178,38 @@ struct DrawCacheInfo {
 
 pub fn is_fully_transparent(color_transform: &ColorTransform) -> bool {
     color_transform.a_multiply.is_zero() && color_transform.a_add <= 0
+}
+
+fn draw_filtered<'gc>(
+    this: DisplayObject<'gc>,
+    context: &mut RenderContext<'_, 'gc>,
+    content: FilteredContent,
+    volatile_draws: u64,
+) -> Option<BitmapInfo> {
+    let filter_cache = &mut context.library.filter_cache;
+    let lookup = if filter_cache.volatile_draws() == volatile_draws {
+        filter_cache.lookup(&content)
+    } else {
+        Lookup::Skip
+    };
+    let swf_version = this.swf_version();
+    let base = this.base();
+    let mut cache = base.bitmap_cache_mut();
+    let cache = cache.as_mut()?;
+    if let Lookup::Hit(bitmap) = lookup {
+        cache.share(bitmap.clone());
+        return Some(bitmap);
+    }
+    cache.allocate(context.renderer, content.width, content.height, swf_version);
+    let bitmap = cache.bitmap()?;
+    if let Lookup::Store(key) = lookup {
+        cache.share(bitmap.clone());
+        filter_cache.store(key, content.clone(), bitmap.clone());
+    }
+    context
+        .cache_draws
+        .push(content.into_draw(bitmap.handle.clone()));
+    Some(bitmap)
 }
 
 pub fn render_base<'gc>(
@@ -1220,7 +1287,7 @@ pub fn render_base<'gc>(
                 };
                 let draw_offset = Point::new(filter_rect.x_min, filter_rect.y_min);
                 if cache.is_dirty(&base_transform.matrix, width, height) {
-                    cache.update(
+                    let deferred = cache.update(
                         context.renderer,
                         base_transform.matrix,
                         width,
@@ -1229,18 +1296,26 @@ pub fn render_base<'gc>(
                         filter_rect.height() as u32,
                         draw_offset,
                         swf_version,
+                        !context.is_offscreen && !filters.is_empty(),
                     );
-                    cache_info = cache.bitmap().map(|bitmap| DrawCacheInfo {
-                        bitmap,
-                        dirty: true,
-                        base_transform,
-                        bounds,
-                        draw_offset,
-                        filters,
-                    });
+                    let bitmap = if deferred { None } else { cache.bitmap() };
+                    if deferred || bitmap.is_some() {
+                        cache_info = Some(DrawCacheInfo {
+                            bitmap,
+                            width: filter_rect.width() as u32,
+                            height: filter_rect.height() as u32,
+                            dirty: true,
+                            base_transform,
+                            bounds,
+                            draw_offset,
+                            filters,
+                        });
+                    }
                 } else {
                     cache_info = cache.bitmap().map(|bitmap| DrawCacheInfo {
-                        bitmap,
+                        bitmap: Some(bitmap),
+                        width: filter_rect.width() as u32,
+                        height: filter_rect.height() as u32,
                         dirty: false,
                         base_transform,
                         bounds,
@@ -1266,7 +1341,7 @@ pub fn render_base<'gc>(
     };
 
     // We can't hold `cache` (which will hold `base`), so this is split up
-    if let Some(cache_info) = cache_info {
+    if let Some(mut cache_info) = cache_info {
         // In order to render an object to a texture, we need to draw its entire bounds.
         // Calculate the offset from tx/ty in order to accommodate any drawings that extend the bounds
         // negatively
@@ -1302,13 +1377,21 @@ pub fn render_base<'gc>(
                 stage: context.stage,
                 player_runtime: context.player_runtime,
             };
+            let volatile_draws = offscreen_context.library.filter_cache.volatile_draws();
             this.render_self(&mut offscreen_context);
-            offscreen_context.cache_draws.push(BitmapCacheEntry {
-                handle: cache_info.bitmap.handle.clone(),
+            let content = FilteredContent {
                 commands: offscreen_context.commands,
-                clear: this.opaque_background().unwrap_or_default(),
                 filters: cache_info.filters,
-            });
+                clear: this.opaque_background().unwrap_or_default(),
+                width: cache_info.width,
+                height: cache_info.height,
+                quality: context.stage.quality(),
+            };
+            if let Some(bitmap) = cache_info.bitmap.clone() {
+                context.cache_draws.push(content.into_draw(bitmap.handle));
+            } else {
+                cache_info.bitmap = draw_filtered(this, context, content, volatile_draws);
+            }
         }
 
         // When rendering it back, ensure we're only keeping the translation - scale/rotation is within the image already
@@ -1316,9 +1399,12 @@ pub fn render_base<'gc>(
             this,
             context,
             |context| {
-                let region = cache_info.bitmap.full_region();
+                let Some(bitmap) = cache_info.bitmap else {
+                    return;
+                };
+                let region = bitmap.full_region();
                 context.commands.render_bitmap(
-                    cache_info.bitmap.handle,
+                    bitmap.handle,
                     Transform {
                         matrix: Matrix {
                             tx: context.transform_stack.transform().matrix.tx + offset_x,

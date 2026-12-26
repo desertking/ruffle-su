@@ -2130,6 +2130,7 @@ impl Player {
             let commands = render_context.commands;
 
             gc_root.library.sweep_font_caches();
+            gc_root.library.filter_cache.sweep();
 
             (cache_draws, commands)
         });
