@@ -306,6 +306,11 @@ impl<'gc> GcRootData<'gc> {
     }
 }
 
+const GC_PACING: gc_arena::metrics::Pacing = gc_arena::metrics::Pacing {
+    keep_factor: 0.25,
+    ..gc_arena::metrics::Pacing::DEFAULT
+};
+
 type GcArena = gc_arena::Arena<Rootable![GcRoot<'_>]>;
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -3201,16 +3206,20 @@ impl PlayerBuilder {
                 debug_ui: Default::default(),
 
                 // GC data
-                gc_arena: Rc::new(RefCell::new(GcArena::new(|gc_context| {
-                    Self::create_gc_root(
-                        gc_context,
-                        player_version,
-                        self.player_runtime,
-                        self.fullscreen,
-                        self.external_interface_provider,
-                        self.fs_command_provider,
-                    )
-                }))),
+                gc_arena: Rc::new(RefCell::new({
+                    let arena = GcArena::new(|gc_context| {
+                        Self::create_gc_root(
+                            gc_context,
+                            player_version,
+                            self.player_runtime,
+                            self.fullscreen,
+                            self.external_interface_provider,
+                            self.fs_command_provider,
+                        )
+                    });
+                    arena.metrics().set_pacing(GC_PACING);
+                    arena
+                })),
             })
         });
 
