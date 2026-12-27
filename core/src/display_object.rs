@@ -361,7 +361,9 @@ impl Default for DisplayObjectBase<'_> {
             sound_transform: Default::default(),
             blend_mode: Default::default(),
             opaque_background: Default::default(),
-            flags: Cell::new(DisplayObjectFlags::VISIBLE),
+            flags: Cell::new(
+                DisplayObjectFlags::VISIBLE.union(DisplayObjectFlags::FRAME_WORK_PENDING),
+            ),
             scroll_rect: Cell::new(None),
             next_scroll_rect: Default::default(),
             scaling_grid: Default::default(),
@@ -383,7 +385,27 @@ impl<'gc> DisplayObjectBase<'gc> {
     /// Reset all properties that would be adjusted by a movie load.
     fn reset_for_movie_load(&self) {
         let flags_to_keep = self.flags.get() & DisplayObjectFlags::LOCK_ROOT;
-        self.flags.set(flags_to_keep | DisplayObjectFlags::VISIBLE);
+        self.flags.set(
+            flags_to_keep | DisplayObjectFlags::VISIBLE | DisplayObjectFlags::FRAME_WORK_PENDING,
+        );
+    }
+
+    pub fn frame_work_pending(&self) -> bool {
+        self.contains_flag(DisplayObjectFlags::FRAME_WORK_PENDING)
+    }
+
+    pub fn set_frame_work_pending_self(&self, value: bool) {
+        self.set_flag(DisplayObjectFlags::FRAME_WORK_PENDING, value);
+    }
+
+    pub fn mark_frame_work_pending(&self) {
+        self.set_flag(DisplayObjectFlags::FRAME_WORK_PENDING, true);
+        let mut parent = self.parent();
+        while let Some(ancestor) = parent {
+            let base = ancestor.base();
+            base.set_flag(DisplayObjectFlags::FRAME_WORK_PENDING, true);
+            parent = base.parent();
+        }
     }
 
     fn depth(&self) -> Depth {
@@ -647,7 +669,8 @@ impl<'gc> DisplayObjectBase<'gc> {
     /// You should almost always use `DisplayObject.set_parent` instead, which
     /// properly handles 'orphan' movie clips
     fn set_parent_ignoring_orphan_list(this: &Write<Self>, parent: Option<DisplayObject<'gc>>) {
-        unlock!(this, Self, parent).set(parent)
+        unlock!(this, Self, parent).set(parent);
+        this.mark_frame_work_pending();
     }
 
     fn avm1_removed(&self) -> bool {
@@ -2491,9 +2514,16 @@ pub trait TDisplayObject<'gc>:
     fn run_frame_scripts(self, context: &mut UpdateContext<'gc>) {
         if let Some(container) = self.as_container() {
             for child in container.iter_render_list() {
-                child.run_frame_scripts(context);
+                if child.base().frame_work_pending() {
+                    child.run_frame_scripts(context);
+                }
             }
         }
+    }
+
+    #[no_dynamic]
+    fn needs_frame_visit(self) -> bool {
+        self.object2().is_none() || self.base().frame_work_pending()
     }
 
     /// Called before the child is about to be rendered.
@@ -3063,6 +3093,8 @@ bitflags! {
         /// Whether the frame phases currently have nothing to do for this
         /// object and its whole subtree.
         const TIMELINE_IDLE           = 1 << 18;
+
+        const FRAME_WORK_PENDING      = 1 << 19;
     }
 }
 
