@@ -14,7 +14,7 @@ use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ExtendedColorType, ImageEncoder, ImageError};
 use ruffle_render::backend::RenderBackend;
-use ruffle_render::bitmap::{PixelRegion, PixelSnapping};
+use ruffle_render::bitmap::{OffscreenBitmap, PixelRegion, PixelSnapping};
 use ruffle_render::commands::{CommandHandler, CommandList, RenderBlendMode};
 use ruffle_render::filters::{
     DisplacementMapFilter, DisplacementMapFilterComponent, DisplacementMapFilterMode, Filter,
@@ -1636,6 +1636,18 @@ pub fn apply_filter<'gc>(
         return;
     }
 
+    if apply_filter_on_cpu(
+        context,
+        target,
+        source,
+        source_point,
+        source_size,
+        dest_point,
+        &filter,
+    ) {
+        return;
+    }
+
     let source_handle = source.bitmap_handle(context.gc(), context.renderer);
     let (target, _) = target.overwrite_cpu_pixels_from_gpu(context.gc());
     let mut write = target.borrow_mut(context.gc());
@@ -1656,6 +1668,75 @@ pub fn apply_filter<'gc>(
             tracing::warn!("BitmapData.apply_filter: Renderer not yet implemented")
         }
     }
+}
+
+fn can_read_everything(bitmap: BitmapData<'_>) -> bool {
+    bitmap.can_read(PixelRegion::for_whole_size(bitmap.width(), bitmap.height()))
+}
+
+fn apply_filter_on_cpu<'gc>(
+    context: &mut UpdateContext<'gc>,
+    target: BitmapData<'gc>,
+    source: BitmapData<'gc>,
+    source_point: (u32, u32),
+    (width, height): (u32, u32),
+    dest_point: (i32, i32),
+    filter: &Filter,
+) -> bool {
+    if source_point != (0, 0)
+        || (width, height) != (source.width(), source.height())
+        || !can_read_everything(source)
+        || !can_read_everything(target)
+    {
+        return false;
+    }
+
+    let filtered = {
+        let read = source.sync(context.renderer).borrow();
+        context
+            .renderer
+            .apply_filter_cpu(filter, read.pixels_rgba(), width, height)
+    };
+    let Some(filtered) = filtered else {
+        return false;
+    };
+
+    let mut write = target.sync(context.renderer).borrow_mut(context.gc());
+    let (target_width, target_height) = (write.width(), write.height());
+    let skip_x = dest_point.0.min(0).unsigned_abs();
+    let skip_y = dest_point.1.min(0).unsigned_abs();
+    let x = dest_point.0.max(0) as u32;
+    let y = dest_point.1.max(0) as u32;
+    let copy_width = width
+        .saturating_sub(skip_x)
+        .min(target_width.saturating_sub(x));
+    let copy_height = height
+        .saturating_sub(skip_y)
+        .min(target_height.saturating_sub(y));
+    if copy_width == 0 || copy_height == 0 {
+        return true;
+    }
+
+    let opaque = !write.transparency();
+    let pixels = write.pixels_rgba_mut();
+    let length = copy_width as usize * 4;
+    for row in 0..copy_height {
+        let from = ((skip_y + row) as usize * width as usize + skip_x as usize) * 4;
+        let to = ((y + row) as usize * target_width as usize + x as usize) * 4;
+        let line = &mut pixels[to..to + length];
+        line.copy_from_slice(&filtered[from..from + length]);
+        if opaque {
+            line.iter_mut()
+                .skip(3)
+                .step_by(4)
+                .for_each(|alpha| *alpha = 255);
+        }
+    }
+    write.set_cpu_dirty(
+        context.gc(),
+        PixelRegion::for_region(x, y, copy_width, copy_height),
+    );
+    true
 }
 
 fn copy_on_cpu<'gc>(
@@ -1827,10 +1908,12 @@ pub fn draw<'gc>(
     transform_stack.push(&transform);
 
     let mut cache_draws = vec![];
+    let mut offscreen_bitmaps = vec![];
     let mut render_context = RenderContext {
         renderer: context.renderer,
         commands: CommandList::new(),
         cache_draws: &mut cache_draws,
+        offscreen_bitmaps: Some(&mut offscreen_bitmaps),
         gc_context: context.gc_context,
         library: context.library,
         ui: context.ui,
@@ -1900,14 +1983,38 @@ pub fn draw<'gc>(
     };
 
     if blend_mode == BlendMode::Normal
-        && clip_mat.is_none()
         && cache_draws.is_empty()
-        && target.can_read(PixelRegion::for_whole_size(target.width(), target.height()))
+        && can_read_everything(target)
+        && offscreen_bitmaps
+            .iter()
+            .all(|bitmap| !bitmap.ptr_eq(target) && can_read_everything(*bitmap))
     {
+        let handles: Vec<_> = offscreen_bitmaps
+            .iter()
+            .map(|bitmap| bitmap.bitmap_handle(context.gc(), context.renderer))
+            .collect();
+        let sources: Vec<_> = offscreen_bitmaps
+            .iter()
+            .map(|bitmap| {
+                let region = PixelRegion::for_whole_size(bitmap.width(), bitmap.height());
+                bitmap.read_area(region, context.renderer)
+            })
+            .collect();
+        let bitmaps: Vec<_> = handles
+            .iter()
+            .zip(&sources)
+            .map(|(handle, data)| OffscreenBitmap {
+                handle: handle.clone(),
+                width: data.width(),
+                height: data.height(),
+                rgba: data.pixels_rgba(),
+            })
+            .collect();
         let mut write = target.sync(context.renderer).borrow_mut(context.gc());
         let (width, height) = (write.width(), write.height());
         if let Some(region) = context.renderer.render_offscreen_cpu(
             &commands,
+            &bitmaps,
             quality,
             width,
             height,
