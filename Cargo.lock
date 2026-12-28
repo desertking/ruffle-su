@@ -3418,7 +3418,7 @@ dependencies = [
 [[package]]
 name = "nihav_codec_support"
 version = "0.1.0"
-source = "git+https://github.com/ruffle-rs/nihav-vp6?rev=b412f20bb62d3e84a022e34a2cdb08f84584a58f#b412f20bb62d3e84a022e34a2cdb08f84584a58f"
+source = "git+https://github.com/desertking/nihav-vp6?rev=ecf7e98020ab3783f31e85d8a8bc939878cccd48#ecf7e98020ab3783f31e85d8a8bc939878cccd48"
 dependencies = [
  "nihav_core",
 ]
@@ -3426,12 +3426,12 @@ dependencies = [
 [[package]]
 name = "nihav_core"
 version = "0.1.0"
-source = "git+https://github.com/ruffle-rs/nihav-vp6?rev=b412f20bb62d3e84a022e34a2cdb08f84584a58f#b412f20bb62d3e84a022e34a2cdb08f84584a58f"
+source = "git+https://github.com/desertking/nihav-vp6?rev=ecf7e98020ab3783f31e85d8a8bc939878cccd48#ecf7e98020ab3783f31e85d8a8bc939878cccd48"
 
 [[package]]
 name = "nihav_duck"
 version = "0.1.0"
-source = "git+https://github.com/ruffle-rs/nihav-vp6?rev=b412f20bb62d3e84a022e34a2cdb08f84584a58f#b412f20bb62d3e84a022e34a2cdb08f84584a58f"
+source = "git+https://github.com/desertking/nihav-vp6?rev=ecf7e98020ab3783f31e85d8a8bc939878cccd48#ecf7e98020ab3783f31e85d8a8bc939878cccd48"
 dependencies = [
  "nihav_codec_support",
  "nihav_core",
