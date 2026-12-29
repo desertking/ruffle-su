@@ -1,0 +1,100 @@
+use js_sys::{Array, Function, Object, Reflect, Uint8Array, WebAssembly};
+use std::cell::RefCell;
+use wasm_bindgen::{JsCast, JsValue};
+
+fn helper_imports() -> Option<Object> {
+    let exports = wasm_bindgen::exports();
+    let helpers = Object::new();
+    for (name, _) in ruffle_core::JIT_HELPERS {
+        let f = Reflect::get(&exports, &JsValue::from_str(&format!("ruffle_jit_{name}"))).ok()?;
+        if !f.is_function() {
+            return None;
+        }
+        Reflect::set(&helpers, &JsValue::from_str(name), &f).ok()?;
+    }
+    let imports = Object::new();
+    Reflect::set(
+        &imports,
+        &JsValue::from_str(ruffle_core::JIT_IMPORT_MODULE),
+        &helpers,
+    )
+    .ok()?;
+    Some(imports)
+}
+
+#[derive(Default)]
+pub struct WebJit {
+    functions: RefCell<Vec<Function>>,
+    imports: RefCell<Option<Object>>,
+}
+
+impl ruffle_core::JitBackend for WebJit {
+    fn instantiate(&self, wasm: &[u8]) -> Option<u32> {
+        let bytes = Uint8Array::from(wasm);
+        let module = match WebAssembly::Module::new(&bytes.into()) {
+            Ok(module) => module,
+            Err(e) => {
+                tracing::warn!("jit: module rejected: {:?}", e);
+                return None;
+            }
+        };
+        let imports = {
+            let mut cached = self.imports.borrow_mut();
+            if cached.is_none() {
+                *cached = helper_imports();
+            }
+            cached.clone()?
+        };
+        let instance = match WebAssembly::Instance::new(&module, &imports) {
+            Ok(instance) => instance,
+            Err(e) => {
+                tracing::warn!("jit: instantiate failed: {:?}", e);
+                return None;
+            }
+        };
+        let function = Reflect::get(
+            &instance.exports(),
+            &JsValue::from_str(ruffle_core::JIT_ENTRY_EXPORT),
+        )
+        .ok()?
+        .dyn_into::<Function>()
+        .ok()?;
+        let mut functions = self.functions.borrow_mut();
+        functions.push(function);
+        Some(functions.len() as u32 - 1)
+    }
+
+    fn call(&self, handle: u32, args: &[f64]) -> Option<f64> {
+        let function = self.functions.borrow().get(handle as usize)?.clone();
+        let this = JsValue::UNDEFINED;
+        let result = match *args {
+            [] => function.call0(&this),
+            [a] => function.call1(&this, &JsValue::from_f64(a)),
+            [a, b] => function.call2(&this, &JsValue::from_f64(a), &JsValue::from_f64(b)),
+            [a, b, c] => function.call3(
+                &this,
+                &JsValue::from_f64(a),
+                &JsValue::from_f64(b),
+                &JsValue::from_f64(c),
+            ),
+            _ => {
+                let array = Array::new();
+                for &arg in args {
+                    array.push(&JsValue::from_f64(arg));
+                }
+                function.apply(&this, &array)
+            }
+        };
+        result.ok()?.as_f64()
+    }
+}
+
+pub fn install_if_enabled() {
+    let enabled = Reflect::get(&js_sys::global(), &JsValue::from_str("RUFFLE_JIT"))
+        .map(|v| v.is_truthy())
+        .unwrap_or(false);
+    if enabled {
+        ruffle_core::set_jit_backend(Some(Box::new(WebJit::default())));
+        tracing::info!("jit: enabled");
+    }
+}
