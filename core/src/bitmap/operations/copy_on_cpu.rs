@@ -68,6 +68,13 @@ pub fn copy_on_cpu<'gc>(
                 let dest_row = &mut dest.raw_pixels_mut()[dest_start..dest_start + width];
                 let src_row = &source.raw_pixels()[src_start..src_start + width];
                 if blend {
+                    if src_row.iter().all(|src| src.alpha() == 255) {
+                        dest_row.copy_from_slice(src_row);
+                        continue;
+                    }
+                    if src_row.iter().all(|src| src.is_transparent_black()) {
+                        continue;
+                    }
                     // Keep the `opaque` check inside the loop: LLVM if-converts it and
                     // vectorizes the whole body, measurably better than two split loops.
                     for (dest, src) in dest_row.iter_mut().zip(src_row) {
