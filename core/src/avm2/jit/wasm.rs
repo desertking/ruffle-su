@@ -104,6 +104,7 @@ pub(super) fn toi32_body() -> Vec<u8> {
 }
 
 pub const IMPORT_MODULE: &str = "ruffle";
+pub const MEMORY_IMPORT: &str = "memory";
 pub const ENTRY_EXPORT: &str = "run";
 
 pub const HELPERS: [(&str, u32); 9] = [

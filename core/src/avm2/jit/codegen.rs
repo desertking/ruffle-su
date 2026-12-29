@@ -1,4 +1,5 @@
 use super::analysis::{Analysis, SlotKind, St, Ty, natives};
+use super::memory::{MemLayout, emit_inline_num_load, emit_inline_store};
 use super::wasm::*;
 use crate::avm2::object::TObject;
 use crate::avm2::op::Op;
@@ -89,12 +90,15 @@ pub(super) struct SlotLoad<'gc> {
     pub(super) out: u32,
 }
 
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_slot_load(
     c: &mut Code,
     vc: &mut Cache,
     l: &Layout,
     ip: usize,
     st: &St<'_>,
+    mem: Option<&MemLayout>,
+    addr: u32,
     temp_base: u32,
     load: SlotLoad<'_>,
 ) -> Option<u32> {
@@ -112,11 +116,19 @@ pub(super) fn emit_slot_load(
         F_GET_NUM
     };
     let t = vc.temp();
-    c.get(load.receiver)
-        .i32c(load.slot as i32)
-        .op(0x10)
-        .u32(f)
-        .set(temp_base + t);
+    match mem {
+        Some(m) if f == F_GET_NUM => {
+            emit_inline_num_load(c, m, load.receiver, load.slot, addr);
+            c.set(temp_base + t);
+        }
+        _ => {
+            c.get(load.receiver)
+                .i32c(load.slot as i32)
+                .op(0x10)
+                .u32(f)
+                .set(temp_base + t);
+        }
+    }
     if f == F_GET_OBJ {
         emit_sentinel_check(c, l, ip, st, temp_base + t)?;
     }
@@ -233,6 +245,7 @@ pub(super) fn generate(
     num_params: u32,
     num_locals: u32,
     max_stack: u32,
+    mem: Option<&MemLayout>,
     progress: &Cell<usize>,
 ) -> Option<Vec<u8>> {
     let wasm_params = num_params + 1;
@@ -244,7 +257,8 @@ pub(super) fn generate(
     };
     let pc = l.pc;
     let budget = l.budget;
-    let temp_base = budget + 1;
+    let addr = budget + 1;
+    let temp_base = budget + 2;
     let nblocks = an.block_starts.len() as u32;
     let mut block_of = vec![0u32; ops.len()];
     for (b, &start) in an.block_starts.iter().enumerate() {
@@ -384,7 +398,8 @@ pub(super) fn generate(
                         slot: *index as u32,
                         out: slot(d - 1),
                     };
-                    let vn = emit_slot_load(&mut c, &mut vc, &l, ip, st, temp_base, load)?;
+                    let vn =
+                        emit_slot_load(&mut c, &mut vc, &l, ip, st, mem, addr, temp_base, load)?;
                     vc.stack.push(vn);
                     continue;
                 }
@@ -398,6 +413,23 @@ pub(super) fn generate(
                         vc.checked.push(recv_vn);
                     }
                     let vt = st.stack[d - 1];
+                    if let Some(m) = mem
+                        && matches!(k, SlotKind::Number | SlotKind::Int)
+                    {
+                        emit_inline_store(
+                            &mut c,
+                            m,
+                            slot(d - 2),
+                            slot(d - 1),
+                            *index as u32,
+                            addr,
+                            k == SlotKind::Int,
+                        );
+                        let s = *index as u32;
+                        vc.loads.retain(|e| e.1 != s);
+                        vc.pop(2);
+                        continue;
+                    }
                     c.get(slot(d - 2)).i32c(*index as i32);
                     let kind = match k {
                         SlotKind::Number => {
@@ -682,7 +714,7 @@ pub(super) fn generate(
     if extra_locals + max_stack > 0 {
         body.u32(extra_locals + max_stack).op(F64);
     }
-    body.u32(2).op(I32);
+    body.u32(3).op(I32);
     if vc.max_temp > 0 {
         body.u32(vc.max_temp).op(F64);
     }
@@ -707,9 +739,17 @@ pub(super) fn generate(
     types.op(0x60).u32(1).op(I32).u32(1).op(F64);
     section(&mut module, 1, &types.bytes);
     let mut imports = Code { bytes: Vec::new() };
-    imports.u32(HELPERS.len() as u32);
+    imports.u32(HELPERS.len() as u32 + mem.is_some() as u32);
     for (name, ty) in HELPERS {
         imports.name(IMPORT_MODULE).name(name).op(0x00).u32(ty);
+    }
+    if mem.is_some() {
+        imports
+            .name(IMPORT_MODULE)
+            .name(MEMORY_IMPORT)
+            .op(0x02)
+            .op(0x00)
+            .u32(0);
     }
     section(&mut module, 2, &imports.bytes);
     section(&mut module, 3, &[2, 0, 1]);

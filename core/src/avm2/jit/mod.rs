@@ -1,9 +1,10 @@
 mod analysis;
 mod codegen;
+mod memory;
 mod runtime;
 mod wasm;
 
-pub use wasm::{ENTRY_EXPORT, HELPERS, IMPORT_MODULE};
+pub use wasm::{ENTRY_EXPORT, HELPERS, IMPORT_MODULE, MEMORY_IMPORT};
 
 pub use runtime::{
     helper_call_method, helper_call_native, helper_deopt_begin, helper_deopt_value,
@@ -29,6 +30,9 @@ use swf::avm2::types::MethodFlags as AbcMethodFlags;
 pub trait JitBackend {
     fn instantiate(&self, wasm: &[u8]) -> Option<u32>;
     fn call(&self, handle: u32, args: &[f64]) -> Option<f64>;
+    fn shares_memory(&self) -> bool {
+        false
+    }
 }
 
 thread_local! {
@@ -439,9 +443,22 @@ fn compile<'gc>(method: Method<'gc>, activation: &mut Activation<'_, 'gc>) -> Op
         .map(|s| s.stack.len() + 1)
         .max()
         .unwrap_or(1) as u32;
+    let shares_memory = BACKEND.with(|b| b.borrow().as_ref().is_some_and(|b| b.shares_memory()));
+    let layout = if shares_memory {
+        memory::layout()
+    } else {
+        None
+    };
     let progress = Cell::new(0);
-    let Some(wasm) = codegen::generate(ops, &an, num_params, num_locals, max_stack, &progress)
-    else {
+    let Some(wasm) = codegen::generate(
+        ops,
+        &an,
+        num_params,
+        num_locals,
+        max_stack,
+        layout.as_ref(),
+        &progress,
+    ) else {
         let ip = progress.get();
         tracing::debug!(
             "jit: reject {}: codegen at ip {} {:?} {:?}",
