@@ -112,6 +112,7 @@ impl<'gc> Graphic<'gc> {
     }
 
     pub fn drawing_mut(&self) -> RefMut<'_, Drawing> {
+        self.base().invalidate_parent_bounds();
         self.0.drawing.get_or_init(Default::default).borrow_mut()
     }
 
@@ -121,6 +122,7 @@ impl<'gc> Graphic<'gc> {
 
     fn set_shared(self, mc: &Mutation<'gc>, shared: Gc<'gc, GraphicShared<'gc>>) {
         unlock!(Gc::write(mc, self.0), GraphicData, shared).set(shared);
+        self.base().invalidate_parent_bounds();
     }
 
     /// Returns the best shape handle for the current scale, tessellating if necessary.
@@ -222,6 +224,7 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
     }
 
     fn replace_with(self, context: &mut UpdateContext<'gc>, id: CharacterId) {
+        self.base().invalidate_parent_bounds();
         // Static assets like Graphics can replace themselves via a PlaceObject tag with PlaceObjectAction::Replace.
         // This does not create a new instance, but instead swaps out the underlying static data to point to the new art.
         if let Some(new_graphic) = context
@@ -272,9 +275,9 @@ impl<'gc> TDisplayObject<'gc> for Graphic<'gc> {
     ) -> bool {
         // Transform point to local coordinates and test.
         if (!options.contains(HitTestOptions::SKIP_INVISIBLE) || self.visible())
-            && self.world_bounds(BoundsMode::Engine).contains(point)
+            && self.hit_test_world_bounds().contains(point)
         {
-            let Some(local_matrix) = self.global_to_local_matrix() else {
+            let Some(local_matrix) = self.hit_test_global_to_local_matrix() else {
                 return false;
             };
             let point = local_matrix * point;

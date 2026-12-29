@@ -75,6 +75,7 @@ impl<'gc> Text<'gc> {
     fn set_shared(&self, context: &mut UpdateContext<'gc>, to: Gc<'gc, TextShared<'gc>>) {
         let mc = context.gc();
         unlock!(Gc::write(mc, self.0), TextData, shared).set(to);
+        self.base().invalidate_parent_bounds();
     }
 
     pub fn set_render_settings(self, settings: TextRenderSettings) {
@@ -123,6 +124,7 @@ impl<'gc> TDisplayObject<'gc> for Text<'gc> {
     }
 
     fn replace_with(self, context: &mut UpdateContext<'gc>, id: CharacterId) {
+        self.base().invalidate_parent_bounds();
         if let Some(new_text) = context
             .library
             .library_for_movie_mut(self.movie())
@@ -207,7 +209,7 @@ impl<'gc> TDisplayObject<'gc> for Text<'gc> {
         options: HitTestOptions,
     ) -> bool {
         if (!options.contains(HitTestOptions::SKIP_INVISIBLE) || self.visible())
-            && self.world_bounds(BoundsMode::Engine).contains(point)
+            && self.hit_test_world_bounds().contains(point)
         {
             // Texts using the "Advanced text rendering" always hit test using their bounding box.
             if self.0.render_settings.borrow().is_advanced() {
@@ -217,7 +219,7 @@ impl<'gc> TDisplayObject<'gc> for Text<'gc> {
             let shared = self.0.shared.get();
 
             // Transform the point into the text's local space.
-            let Some(local_matrix) = self.global_to_local_matrix() else {
+            let Some(local_matrix) = self.hit_test_global_to_local_matrix() else {
                 return false;
             };
             let Some(text_matrix) = shared.text_transform.inverse() else {
