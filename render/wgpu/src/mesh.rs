@@ -8,17 +8,18 @@ use wgpu::util::DeviceExt;
 use crate::buffer_builder::BufferBuilder;
 use ruffle_render::backend::{ShapeHandle, ShapeHandleImpl};
 use ruffle_render::bitmap::BitmapSource;
-use ruffle_render::tessellator::{Bitmap, Draw as LyonDraw, DrawType as TessDrawType, Gradient};
-use swf::{CharacterId, GradientInterpolation};
-
-/// How big to make gradient textures. Larger will keep more detail, but be slower and use more memory.
-const GRADIENT_SIZE: usize = 256;
+use ruffle_render::cpu_raster::CpuMesh;
+use ruffle_render::tessellator::{
+    Bitmap, Draw as LyonDraw, DrawType as TessDrawType, GRADIENT_LUT_SIZE, Gradient,
+};
+use swf::CharacterId;
 
 #[derive(Debug)]
 pub struct Mesh {
     pub draws: Vec<Draw>,
     pub vertex_buffer: wgpu::Buffer,
     pub index_buffer: wgpu::Buffer,
+    pub cpu: Option<CpuMesh>,
 }
 
 impl ShapeHandleImpl for Mesh {}
@@ -144,19 +145,6 @@ pub enum PendingDrawType {
     },
 }
 
-/// Converts an RGBA color from sRGB space to linear color space.
-fn srgb_to_linear(color: f32) -> f32 {
-    if color <= 0.04045 {
-        color / 12.92
-    } else {
-        f32::powf((color + 0.055) / 1.055, 2.4)
-    }
-}
-
-fn lerp(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t
-}
-
 impl PendingDrawType {
     pub fn color() -> Self {
         PendingDrawType::Color
@@ -259,73 +247,13 @@ impl CommonGradient {
         gradient: Gradient,
         uniform_buffers: &mut BufferBuilder,
     ) -> Self {
-        let colors = if gradient.records.is_empty() {
-            [0; GRADIENT_SIZE * 4]
-        } else {
-            let mut colors = [0; GRADIENT_SIZE * 4];
-            let mut last = 0;
-            let mut next;
-
-            let convert = if gradient.interpolation == GradientInterpolation::LinearRgb {
-                |c| srgb_to_linear(c / 255.0) * 255.0
-            } else {
-                |c| c
-            };
-
-            for t in 0..GRADIENT_SIZE {
-                if last + 1 < gradient.records.len()
-                    && t > gradient.records[last + 1].ratio as usize
-                {
-                    last += 1;
-                }
-                next = (last + 1).min(gradient.records.len() - 1);
-
-                assert!(last == next || last + 1 == next);
-
-                let last_record = &gradient.records[last];
-                let next_record = &gradient.records[next];
-
-                let a = if t <= last_record.ratio as usize || last_record.ratio == next_record.ratio
-                {
-                    // We are before the first gradient record,
-                    // or this record's ratio is equal to the next one,
-                    // meaning we need to do a full stop of this color for 1 pixel.
-                    0.0
-                } else if t > next_record.ratio as usize {
-                    // We are after the last record
-                    1.0
-                } else {
-                    (t as f32 - last_record.ratio as f32)
-                        / (next_record.ratio as f32 - last_record.ratio as f32)
-                };
-
-                colors[t * 4] = lerp(
-                    convert(last_record.color.r as f32),
-                    convert(next_record.color.r as f32),
-                    a,
-                ) as u8;
-                colors[(t * 4) + 1] = lerp(
-                    convert(last_record.color.g as f32),
-                    convert(next_record.color.g as f32),
-                    a,
-                ) as u8;
-                colors[(t * 4) + 2] = lerp(
-                    convert(last_record.color.b as f32),
-                    convert(next_record.color.b as f32),
-                    a,
-                ) as u8;
-                colors[(t * 4) + 3] =
-                    lerp(last_record.color.a as f32, next_record.color.a as f32, a) as u8;
-            }
-
-            colors
-        };
+        let colors = gradient.color_lut();
         let texture = descriptors.device.create_texture_with_data(
             &descriptors.queue,
             &wgpu::TextureDescriptor {
                 label: None,
                 size: wgpu::Extent3d {
-                    width: GRADIENT_SIZE as u32,
+                    width: GRADIENT_LUT_SIZE as u32,
                     height: 1,
                     depth_or_array_layers: 1,
                 },
