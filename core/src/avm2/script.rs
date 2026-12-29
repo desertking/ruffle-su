@@ -665,6 +665,10 @@ impl<'gc> Script<'gc> {
     /// If the script has not yet been initialized, this will initialize it on
     /// the same stack.
     #[inline]
+    pub fn globals_if_initialized(self) -> Option<Object<'gc>> {
+        self.0.initialized.get().then_some(self.0.globals)
+    }
+
     pub fn globals(self, context: &mut UpdateContext<'gc>) -> Result<Object<'gc>, Error<'gc>> {
         if !self.0.initialized.get() {
             self.0.initialized.set(true);
