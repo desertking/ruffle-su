@@ -1,0 +1,187 @@
+package {
+    import flash.display.Sprite;
+
+    public class Test extends Sprite {
+        public function Test() {
+            var a:Body = new Body(1, 2, 0.5);
+            var b:Body = new Body(-3, 4, 0.25);
+            var j:Joint = new Joint(a, b);
+            var i:int;
+            for (i = 0; i < 60; i++) {
+                j.apply();
+            }
+            trace("apply", a.v.x, a.v.y, a.w, b.v.x, b.v.y, b.w, j.acc, j.count, a.flag, b.flag);
+
+            var chain:Body = a;
+            for (i = 0; i < 5; i++) {
+                var nb:Body = new Body(i, -i, 1);
+                nb.next = chain;
+                chain = nb;
+            }
+            var tail:Body = null;
+            for (i = 0; i < 40; i++) {
+                tail = Body.last(chain);
+            }
+            trace("last", tail === a, Body.depth(chain));
+
+            var broken:Joint = new Joint(a, b);
+            var errors:int = 0;
+            for (i = 0; i < 40; i++) {
+                broken.b = (i % 7 == 3) ? null : b;
+                try {
+                    broken.apply();
+                } catch (e:TypeError) {
+                    errors++;
+                    if (errors == 1) {
+                        trace("error", e.errorID);
+                    }
+                }
+            }
+            trace("broken", errors, broken.count, a.v.x, a.v.y, broken.acc);
+
+            for (i = 0; i < 40; i++) {
+                a.n = a.spin(i);
+            }
+            trace("spin", a.n, a.w);
+
+            var big:Number = 0;
+            for (i = 0; i < 3; i++) {
+                big += a.longLoop(12000);
+            }
+            trace("long", big, a.n);
+
+            var p:Body = null;
+            for (i = 0; i < 40; i++) {
+                p = Body.pick(i % 2 == 0 ? a : null, b);
+            }
+            trace("pick", p === b, Body.pick(a, b) === a);
+
+            for (i = 0; i < 40; i++) {
+                a.flag = a.toggle(i);
+            }
+            trace("toggle", a.flag, a.n);
+
+            var u:uint = 0;
+            for (i = 0; i < 40; i++) {
+                u = a.mixed(i, 4294967295);
+            }
+            trace("mixed", u, a.n);
+
+        }
+    }
+}
+
+class Vec2 {
+    public var x:Number;
+    public var y:Number;
+
+    public function Vec2(x:Number, y:Number) {
+        this.x = x;
+        this.y = y;
+    }
+}
+
+class Body {
+    public var v:Vec2;
+    public var w:Number = 0;
+    public var m_inv:Number;
+    public var n:int = 7;
+    public var flag:Boolean;
+    public var next:Body;
+
+    public function Body(x:Number, y:Number, m:Number) {
+        v = new Vec2(x, y);
+        m_inv = m;
+    }
+
+    public static function last(b:Body):Body {
+        while (b.next) {
+            b = b.next;
+        }
+        return b;
+    }
+
+    public static function depth(b:Body):int {
+        var d:int = 0;
+        while (b) {
+            d++;
+            b = b.next;
+        }
+        return d;
+    }
+
+    public static function pick(a:Body, b:Body):Body {
+        if (a) {
+            return a;
+        }
+        return b;
+    }
+
+    public function spin(k:int):int {
+        var t:int = n * 1103515245 + 12345 + k;
+        w += t * 0.000001;
+        return t >> 3;
+    }
+
+    public function longLoop(count:int):Number {
+        var s:Number = 0;
+        for (var i:int = 0; i < count; i++) {
+            s += v.x * 0.5 + (i & 7);
+            n = n + 1;
+        }
+        return s;
+    }
+
+    public function toggle(k:int):Boolean {
+        n = n ^ k;
+        return !flag;
+    }
+
+    public function mixed(k:int, big:uint):uint {
+        var r:uint = big - k;
+        n = r;
+        return r;
+    }
+}
+
+class Joint {
+    public var a:Body;
+    public var b:Body;
+    public var r1:Vec2 = new Vec2(0.5, -0.25);
+    public var r2:Vec2 = new Vec2(-0.75, 0.125);
+    public var n:Vec2 = new Vec2(0.6, 0.8);
+    public var acc:Number = 0;
+    public var count:int = 0;
+    public var bias:Number = 0.01;
+
+    public function Joint(a:Body, b:Body) {
+        this.a = a;
+        this.b = b;
+    }
+
+    public function apply():void {
+        count++;
+        var dx:Number = a.v.x + -r1.y * a.w;
+        a.v.x += dx * 0.001;
+        var rel:Number = b.v.x + -r2.y * b.w - (a.v.x + -r1.y * a.w);
+        var rely:Number = b.v.y + r2.x * b.w - (a.v.y + r1.x * a.w);
+        var vn:Number = rel * n.x + rely * n.y;
+        var j:Number = (bias - vn) * 0.5;
+        var old:Number = acc;
+        acc = old + j;
+        if (acc > 0) {
+            acc = 0;
+        }
+        j = acc - old;
+        var px:Number = n.x * j;
+        var py:Number = n.y * j;
+        a.v.x += -px * a.m_inv;
+        a.v.y += -py * a.m_inv;
+        a.w += a.m_inv * (r1.x * -py - r1.y * -px);
+        b.v.x += px * b.m_inv;
+        b.v.y += py * b.m_inv;
+        b.w += b.m_inv * (r2.x * py - r2.y * px);
+        a.flag = acc < -0.5;
+        b.flag = !a.flag;
+    }
+}
