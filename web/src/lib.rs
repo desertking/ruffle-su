@@ -1,6 +1,8 @@
 #![deny(clippy::unwrap_used)]
 
 //! Ruffle web frontend.
+#[cfg(all(not(target_feature = "atomics"), target_family = "wasm"))]
+mod allocator;
 mod audio;
 mod builder;
 mod external_interface;
@@ -1365,6 +1367,10 @@ fn parse_movie_parameters(input: &JsValue) -> Vec<(String, String)> {
     }
     params
 }
+
+#[cfg(all(not(target_feature = "atomics"), target_family = "wasm"))]
+#[global_allocator]
+static ALLOCATOR: allocator::Allocator = allocator::new_allocator();
 
 #[wasm_bindgen(start)]
 fn global_init() {
